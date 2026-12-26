@@ -1,0 +1,9 @@
+# Drivers for the production adapters (the memory and SQLite providers need only the standard library).
+psycopg[binary]>=3.2        # ucp_postgres, and the PKCS#11 catalog when it is kept in PostgreSQL
+redis>=5.0                  # ucp_redis
+python-pkcs11>=0.7          # ucp_pkcs11
+pymysql>=1.1                # ucp_mysql (second-vendor profile)
+nats-py>=2.9                # ucp_nats (second-vendor profile); ucp_openbao and ucp_docker need only the standard library
+cryptography>=42            # ucp_pkcs11 (Ed25519 verification outside the module)
+playwright>=1.45           # tests/test_console_browser.py (drives the installed Chrome)
+signxml>=4                 # tests/test_saml.py: independent XML-DSig verification of our SAML assertions

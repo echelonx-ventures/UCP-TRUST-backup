@@ -1,0 +1,82 @@
+# profile: sqlite runs one replica on a persistent volume; production uses PostgreSQL, Redis and a PKCS#11 HSM
+# and scales horizontally.
+profile: production
+
+image:
+  repository: ucp-trust
+  tag: "0.9.0"
+  pullPolicy: IfNotPresent
+
+replicas: 2
+
+# Public origin users reach (device-key signatures and token issuers are bound to it).
+origin: https://id.example.com
+
+# Every secret comes from an existing Secret; nothing secret is set in values. Keys read:
+#   UCP_PLATFORM_KEY, UCP_METRICS_TOKEN, UCP_BACKUP_KEY, and per profile
+#   sqlite: UCP_MASTER_KEY; production: UCP_PG_DSN, UCP_REDIS_URL, UCP_PKCS11_PIN
+existingSecret: ""
+
+production:
+  pgSchema: ucp
+  pkcs11Module: /usr/lib/softhsm/libsofthsm2.so
+  pkcs11Token: ucp
+  redisReplicas: 0
+
+sqlite:
+  storage: 10Gi
+  storageClass: ""
+  jobsIntervalSeconds: 300
+
+otel:
+  endpoint: ""            # e.g. http://otel-collector.observability:4318
+  sampleRatio: "1.0"
+environment: production
+
+resources:
+  requests: {cpu: 250m, memory: 256Mi}
+  limits: {cpu: "2", memory: 1Gi}
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+jobs:
+  schedule: "*/5 * * * *"
+
+backup:
+  enabled: true
+  schedule: "17 2 * * *"
+  drillSchedule: "47 3 * * 0"
+  storage: 50Gi
+  storageClass: ""
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+
+networkPolicy:
+  enabled: true
+  # Namespaces allowed to reach the API (the ingress controller's namespace).
+  ingressNamespaces: [ingress-nginx]
+  # Destinations the pods may reach besides DNS (databases, Redis, HSM, collector, SCIM/SMTP targets).
+  egressCIDRs: [10.0.0.0/8]
+  egressPorts: [5432, 6379, 4318, 443, 587, 1792]
+
+podDisruptionBudget:
+  minAvailable: 1
+
+# TLS inside the pod (end-to-end encryption past the ingress). A kubernetes.io/tls Secret, e.g. from cert-manager; the
+# server re-reads it when the Secret is renewed. Leave empty to terminate TLS at the ingress only.
+tls:
+  secretName: ""
+  clientCASecretName: ""      # optional: verify client certificates (mutual TLS) against ca.crt in this Secret
+  requireClientCert: false
+
+# Addresses of the ingress controllers / load balancers whose X-Forwarded-For is believed (rate limits by client address).
+trustedProxies: []
+# Override token buckets: {"ip_auth": [5, 100], "principal": [20, 200], ...}
+rateLimits: {}

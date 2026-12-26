@@ -1,0 +1,27 @@
+{{- if eq .Values.profile "sqlite" }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ucp.name" . }}-data
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.sqlite.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources: {requests: {storage: {{ .Values.sqlite.storage }}}}
+{{- end }}
+{{- if and .Values.backup.enabled (eq .Values.profile "production") }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ucp.name" . }}-backups
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.backup.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources: {requests: {storage: {{ .Values.backup.storage }}}}
+{{- end }}

@@ -1,0 +1,5 @@
+# Drivers the server image needs at run time (tests also use playwright and signxml; the image does not).
+psycopg[binary]>=3.2
+redis>=5.0
+python-pkcs11>=0.7
+cryptography>=42

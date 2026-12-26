@@ -1,0 +1,53 @@
+{{- if eq .Values.profile "production" }}
+{{- $root := . }}
+{{- $jobs := list (dict "name" "jobs" "schedule" .Values.jobs.schedule "cmd" (list "python" "/app/modules/serve.py" "--run-jobs-once") "backup" false) }}
+{{- if .Values.backup.enabled }}
+{{- $jobs = append $jobs (dict "name" "backup" "schedule" .Values.backup.schedule "backup" true
+      "cmd" (list "sh" "-c" "exec python /app/modules/backup.py create --profile production --out /backups/$(date -u +%Y%m%dT%H%M%SZ)")) }}
+{{- $jobs = append $jobs (dict "name" "backup-drill" "schedule" .Values.backup.drillSchedule "backup" true
+      "cmd" (list "sh" "-c" "exec python /app/modules/backup.py drill --in /backups/$(ls /backups | sort | tail -n 1)")) }}
+{{- end }}
+{{- range $jobs }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "ucp.name" $root }}-{{ .name }}
+  labels: {{- include "ucp.labels" $root | nindent 4 }}
+spec:
+  schedule: {{ .schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "ucp.name" $root }}
+          automountServiceAccountToken: false
+          securityContext: {{- include "ucp.podSecurity" $root | nindent 12 }}
+          containers:
+            - name: {{ .name }}
+              image: "{{ $root.Values.image.repository }}:{{ $root.Values.image.tag }}"
+              command: {{ toJson .cmd }}
+              env: {{- include "ucp.env" $root | nindent 16 }}
+              envFrom:
+                - secretRef: {name: {{ include "ucp.secret" $root }}}
+              securityContext: {{- include "ucp.containerSecurity" $root | nindent 16 }}
+              resources: {{- toYaml $root.Values.resources | nindent 16 }}
+              volumeMounts:
+                - {name: tmp, mountPath: /tmp}
+                {{- if .backup }}
+                - {name: backups, mountPath: /backups}
+                {{- end }}
+          volumes:
+            - name: tmp
+              emptyDir: {sizeLimit: 2Gi}
+            {{- if .backup }}
+            - name: backups
+              persistentVolumeClaim: {claimName: {{ include "ucp.name" $root }}-backups}
+            {{- end }}
+{{- end }}
+{{- end }}

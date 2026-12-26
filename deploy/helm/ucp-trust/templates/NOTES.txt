@@ -1,0 +1,14 @@
+UCP-TRUST ({{ .Values.profile }} profile) is deployed as {{ include "ucp.name" . }}.
+
+  Health:     GET /v1/health (liveness)   GET /v1/ready (readiness: every provider reachable)
+  Metrics:    GET /metrics with "Authorization: Bearer $UCP_METRICS_TOKEN"
+  Origin:     {{ .Values.origin }} (terminate TLS at the ingress in front of the service)
+{{- if eq .Values.profile "production" }}
+  Jobs:       CronJob {{ include "ucp.name" . }}-jobs ({{ .Values.jobs.schedule }})
+{{- if .Values.backup.enabled }}
+  Backups:    CronJob {{ include "ucp.name" . }}-backup ({{ .Values.backup.schedule }}), drill {{ .Values.backup.drillSchedule }}
+{{- end }}
+{{- else }}
+  Jobs:       in-process every {{ .Values.sqlite.jobsIntervalSeconds }}s (single replica)
+  Backups:    kubectl exec into the pod and run modules/backup.py create --profile sqlite --data /data --out <dir>
+{{- end }}

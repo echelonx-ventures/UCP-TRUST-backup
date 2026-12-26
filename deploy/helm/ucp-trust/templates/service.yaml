@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ucp.name" . }}
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{- include "ucp.selector" . | nindent 4 }}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "ucp.name" . }}
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+automountServiceAccountToken: false

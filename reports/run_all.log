@@ -1,0 +1,11 @@
+PASS  Policy engine (CPL)                      13812/13812 vectors passed in 1.3s
+PASS  Encodings (CT-ENC)                       CT-ENC: 222/222 vectors passed
+PASS  Infrastructure, memory providers         49/49 passed
+PASS  Infrastructure, SQLite providers         45/45 passed
+PASS  Infrastructure, production providers     45/45 passed
+PASS  Infrastructure, second-vendor providers  49/49 passed
+PASS  Slice tests (unit + end-to-end)          72 tests in 111.029s — OK
+PASS  Slice tests on production profile        51 tests in 665.707s — OK
+PASS  Slice tests on second-vendor profile     41 tests in 252.031s — OK
+PASS  Console in a real browser (Chrome)       3 tests in 6.424s — OK
+PASS  Container image (Docker)                 container smoke passed

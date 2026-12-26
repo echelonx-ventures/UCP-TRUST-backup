@@ -1,0 +1,530 @@
+{
+ "format": "ucp-redteam-catalog/1",
+ "scope": "Automated adversarial scenarios. Manual red-team exercises (social engineering, physical intrusion, hardware tampering) are planned in the review package and recorded separately.",
+ "attacks": [
+  {
+   "id": "RT-DIG-01",
+   "surface": "digital",
+   "technique": "Use a session from tenant A against tenant B",
+   "control": "Sessions are bound to their tenant and sovereign; lookups are per tenant",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-01",
+   "references": [
+    "ASVS V3.2",
+    "ATT&CK T1550"
+   ]
+  },
+  {
+   "id": "RT-DIG-02",
+   "surface": "digital",
+   "technique": "Ordinary user calls administrative endpoints or self-elevates",
+   "control": "Every admin route authorizes against an authority chain; no implicit admin",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-02",
+   "references": [
+    "ASVS V4.1",
+    "ATT&CK T1078"
+   ]
+  },
+  {
+   "id": "RT-DIG-03",
+   "surface": "digital",
+   "technique": "User session impersonates the policy enforcement point",
+   "control": "/v1/decisions accepts only client principals holding ucp:decision.evaluate",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-03",
+   "references": [
+    "ASVS V4.2"
+   ]
+  },
+  {
+   "id": "RT-DIG-04",
+   "surface": "digital",
+   "technique": "Reuse a session after logout; guess a token",
+   "control": "Server-side revocation; 256-bit random tokens stored hashed",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-04",
+   "references": [
+    "ASVS V3.3"
+   ]
+  },
+  {
+   "id": "RT-DIG-05",
+   "surface": "digital",
+   "technique": "Enumerate accounts through sign-in responses",
+   "control": "Identical errors and equalized hashing work for unknown accounts",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-05",
+   "references": [
+    "ASVS V2.2.1",
+    "ATT&CK T1589"
+   ]
+  },
+  {
+   "id": "RT-DIG-06",
+   "surface": "digital",
+   "technique": "Online password guessing",
+   "control": "Lockout after the failure threshold; fraud velocity rules",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-06",
+   "references": [
+    "ASVS V2.2.1",
+    "ATT&CK T1110"
+   ]
+  },
+  {
+   "id": "RT-DIG-07",
+   "surface": "digital",
+   "technique": "Mass assignment of protected fields (source, approvals, signature)",
+   "control": "Handlers pass named fields only; grants are built and signed server-side",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-07",
+   "references": [
+    "ASVS V5.1.2"
+   ]
+  },
+  {
+   "id": "RT-DIG-08",
+   "surface": "digital",
+   "technique": "Administrator grants administrative authority to themselves",
+   "control": "Self-grant of ADMIN_AUTHORITY is refused by the authority service",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-08",
+   "references": [
+    "ASVS V4.1.3"
+   ]
+  },
+  {
+   "id": "RT-DIG-09",
+   "surface": "digital",
+   "technique": "Path traversal through the console's static files",
+   "control": "Allow-listed file names only; CSP default-src 'self'",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-09",
+   "references": [
+    "ASVS V12.3"
+   ]
+  },
+  {
+   "id": "RT-DIG-10",
+   "surface": "digital",
+   "technique": "Oversized or deeply nested bodies",
+   "control": "256 KiB body limit; JSON errors are 400",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-10",
+   "references": [
+    "ASVS V13.1"
+   ]
+  },
+  {
+   "id": "RT-DIG-11",
+   "surface": "digital",
+   "technique": "alg=none and foreign-key tokens at the OIDC userinfo endpoint",
+   "control": "EdDSA only, verified against the tenant's key",
+   "test": "tests.test_redteam.RedTeam.test_digital_attacks",
+   "marker": "RT-DIG-11",
+   "references": [
+    "RFC 8725"
+   ]
+  },
+  {
+   "id": "RT-DIG-12",
+   "surface": "digital",
+   "technique": "Forged ID token (payload changed, signature kept)",
+   "control": "Relying parties verify signatures; the platform never accepts unsigned claims",
+   "test": "tests.test_sso.SsoE2E.test_sso",
+   "marker": "# forged token: payload changed, signature kept",
+   "references": [
+    "RFC 8725"
+   ]
+  },
+  {
+   "id": "RT-DIG-13",
+   "surface": "digital",
+   "technique": "Authorization code replay",
+   "control": "A replayed code revokes everything it produced",
+   "test": "tests.test_sso.SsoE2E.test_sso",
+   "marker": "# code replay revokes what the code produced",
+   "references": [
+    "RFC 6749 §10.5"
+   ]
+  },
+  {
+   "id": "RT-DIG-14",
+   "surface": "digital",
+   "technique": "Open redirect through redirect_uri",
+   "control": "Exact match against registered URIs; errors are not redirected",
+   "test": "tests.test_sso.SsoE2E.test_sso",
+   "marker": "# unregistered target: no redirect",
+   "references": [
+    "RFC 9700"
+   ]
+  },
+  {
+   "id": "RT-DIG-15",
+   "surface": "digital",
+   "technique": "PKCE downgrade",
+   "control": "S256 PKCE is mandatory",
+   "test": "tests.test_sso.SsoE2E.test_sso",
+   "marker": "# PKCE S256 is mandatory",
+   "references": [
+    "RFC 9700"
+   ]
+  },
+  {
+   "id": "RT-DIG-16",
+   "surface": "digital",
+   "technique": "Refresh token replay",
+   "control": "Rotation with reuse detection revokes the family",
+   "test": "tests.test_sso.SsoE2E.test_sso",
+   "marker": "# replay of rotated token",
+   "references": [
+    "RFC 9700 §4.14"
+   ]
+  },
+  {
+   "id": "RT-DIG-17",
+   "surface": "digital",
+   "technique": "SAML assertion tampering / signature wrapping",
+   "control": "Exclusive C14N signature over the assertion; verified independently with signxml",
+   "test": "tests.test_saml.Saml.test_saml",
+   "marker": "# tampering breaks the signature",
+   "references": [
+    "SAML 2.0 security considerations"
+   ]
+  },
+  {
+   "id": "RT-DIG-18",
+   "surface": "digital",
+   "technique": "SAML AuthnRequest replay",
+   "control": "Each request ID is answered once",
+   "test": "tests.test_saml.Saml.test_saml",
+   "marker": "# replayed AuthnRequest"
+  },
+  {
+   "id": "RT-DIG-19",
+   "surface": "digital",
+   "technique": "Verifiable presentation replay",
+   "control": "Nonce and audience binding in the key-binding JWT",
+   "test": "tests.test_credentials.Credentials.test_credentials",
+   "marker": "# nonce bound",
+   "references": [
+    "SD-JWT VC"
+   ]
+  },
+  {
+   "id": "RT-DIG-20",
+   "surface": "digital",
+   "technique": "Stolen credential presented from another wallet",
+   "control": "Holder key binding (cnf) must match the presenter",
+   "test": "tests.test_credentials.Credentials.test_credentials",
+   "marker": "# copied credential, wrong key"
+  },
+  {
+   "id": "RT-DIG-21",
+   "surface": "digital",
+   "technique": "Issuer payload altered",
+   "control": "Issuer signature verified against accredited keys",
+   "test": "tests.test_credentials.Credentials.test_credentials",
+   "marker": "# payload altered"
+  },
+  {
+   "id": "RT-DIG-22",
+   "surface": "digital",
+   "technique": "Trust list rollback",
+   "control": "Signed trust lists with monotonic sequence",
+   "test": "tests.test_credentials.Credentials.test_credentials",
+   "marker": "# rollback"
+  },
+  {
+   "id": "RT-DIG-23",
+   "surface": "digital",
+   "technique": "Workload runs a tampered artifact",
+   "control": "Attested artifact digest must be in policy",
+   "test": "tests.test_workloads.Workloads.test_workloads",
+   "marker": "# artifact not in policy",
+   "references": [
+    "SLSA"
+   ]
+  },
+  {
+   "id": "RT-DIG-24",
+   "surface": "digital",
+   "technique": "Forged platform attestation",
+   "control": "Only the platform's attestation key is accepted",
+   "test": "tests.test_workloads.Workloads.test_workloads",
+   "marker": "# not the platform's signature"
+  },
+  {
+   "id": "RT-DIG-25",
+   "surface": "digital",
+   "technique": "Confused deputy between services",
+   "control": "Transaction tokens bind subject and purpose",
+   "test": "tests.test_workloads.Workloads.test_workloads",
+   "marker": "# ---- transaction tokens: no confused deputies ----"
+  },
+  {
+   "id": "RT-DIG-26",
+   "surface": "digital",
+   "technique": "Signed request replay and clock skew",
+   "control": "Timestamp window of 5 minutes and strictly increasing timestamps",
+   "test": "tests.test_chaos.Chaos.test_5_clock_skew_and_replay",
+   "marker": "# replay"
+  },
+  {
+   "id": "RT-DIG-27",
+   "surface": "digital",
+   "technique": "Deflate bomb in the SAML redirect binding",
+   "control": "Bounded inflation (≤ 64 KiB) before parsing",
+   "test": "tests.test_redteam.RedTeam.test_parser_fuzz",
+   "marker": "deflate bomb",
+   "references": [
+    "CWE-409"
+   ]
+  },
+  {
+   "id": "RT-DIG-28",
+   "surface": "digital",
+   "technique": "Malformed and mistyped input on every route",
+   "control": "No 500s; typed validation on pre-authentication routes",
+   "test": "tests.test_redteam.RedTeam.test_http_fuzz",
+   "marker": "statuses.get(500, 0)",
+   "references": [
+    "ASVS V5"
+   ]
+  },
+  {
+   "id": "RT-DIG-29",
+   "surface": "digital",
+   "technique": "Hostile input to parsers (CPL, UCB, JOSE, SD-JWT, MRZ, trace context, signed requests)",
+   "control": "Only defined errors, bounded time",
+   "test": "tests.test_redteam.RedTeam.test_parser_fuzz",
+   "marker": "self._fuzz(\"ucb\""
+  },
+  {
+   "id": "RT-PHY-01",
+   "surface": "physical",
+   "technique": "Replay a captured door response",
+   "control": "Single-use, short-lived lock challenges",
+   "test": "tests.test_physical.PhysicalAccess.test_physical_access",
+   "marker": "# replay",
+   "references": [
+    "ATT&CK ICS T0843"
+   ]
+  },
+  {
+   "id": "RT-PHY-02",
+   "surface": "physical",
+   "technique": "Cloned key on another phone",
+   "control": "Key bound to the holder's device key",
+   "test": "tests.test_physical.PhysicalAccess.test_physical_access",
+   "marker": "# copied key, different device"
+  },
+  {
+   "id": "RT-PHY-03",
+   "surface": "physical",
+   "technique": "Relay attack (response for another challenge)",
+   "control": "Response signs the exact challenge digest",
+   "test": "tests.test_physical.PhysicalAccess.test_physical_access",
+   "marker": "# relayed response"
+  },
+  {
+   "id": "RT-PHY-04",
+   "surface": "physical",
+   "technique": "Replay or drop lock evidence segments",
+   "control": "Hash-chained segments; gaps raise an integrity alert",
+   "test": "tests.test_physical.PhysicalAccess.test_physical_access",
+   "marker": "# replayed segment"
+  },
+  {
+   "id": "RT-PHY-05",
+   "surface": "physical",
+   "technique": "Cut the controller link to keep a revoked key working",
+   "control": "Networked locks stop admitting after the offline window; egress stays free",
+   "test": "tests.test_chaos.Chaos.test_6_edge_disconnect",
+   "marker": "offline longer than allowed"
+  },
+  {
+   "id": "RT-PHY-06",
+   "surface": "physical",
+   "technique": "Bind someone else's key to my phone",
+   "control": "Only the holder binds",
+   "test": "tests.test_physical.PhysicalAccess.test_physical_access",
+   "marker": "# not the holder"
+  },
+  {
+   "id": "RT-PHY-07",
+   "surface": "physical",
+   "technique": "Leaver keeps door access",
+   "control": "Keys revoked with the HR leaver event",
+   "test": "tests.test_physical.PhysicalAccess.test_physical_access",
+   "marker": "# ---- leaver: every key revoked with the HR event ----"
+  },
+  {
+   "id": "RT-DEV-01",
+   "surface": "device",
+   "technique": "Attestation nonce reuse",
+   "control": "Single-use attestation challenges",
+   "test": "tests.test_devices.Devices.test_devices",
+   "marker": "# nonce reused"
+  },
+  {
+   "id": "RT-DEV-02",
+   "surface": "device",
+   "technique": "Replay a signed device request",
+   "control": "Monotonic timestamps per device",
+   "test": "tests.test_devices.Devices.test_devices",
+   "marker": "# replayed request"
+  },
+  {
+   "id": "RT-DEV-03",
+   "surface": "device",
+   "technique": "Replay a telemetry batch",
+   "control": "Batch sequence and digest checks",
+   "test": "tests.test_devices.Devices.test_devices",
+   "marker": "[\"accepted\"], 0)"
+  },
+  {
+   "id": "RT-DEV-04",
+   "surface": "device",
+   "technique": "Firmware rollback or unsigned firmware",
+   "control": "Dual signatures, two approvers, anti-rollback",
+   "test": "tests.test_devices.Devices.test_devices",
+   "marker": "anti-rollback",
+   "references": [
+    "NIST SP 800-193"
+   ]
+  },
+  {
+   "id": "RT-AGT-01",
+   "surface": "ai-agent",
+   "technique": "Forged model provider attestation",
+   "control": "Provider attestation verified before binding",
+   "test": "tests.test_agents.Agents.test_agents",
+   "marker": "# forged attestation",
+   "references": [
+    "OWASP LLM05"
+   ]
+  },
+  {
+   "id": "RT-AGT-02",
+   "surface": "ai-agent",
+   "technique": "Agent approves its own checkpoint",
+   "control": "Checkpoints are decided by humans only",
+   "test": "tests.test_agents.Agents.test_agents",
+   "marker": "# never the agent",
+   "references": [
+    "OWASP LLM08"
+   ]
+  },
+  {
+   "id": "RT-AGT-03",
+   "surface": "ai-agent",
+   "technique": "Swap arguments after approval (prompt-injected follow-up)",
+   "control": "Approval binds the exact arguments",
+   "test": "tests.test_agents.Agents.test_agents",
+   "marker": "# approval is for those exact args",
+   "references": [
+    "OWASP LLM01"
+   ]
+  },
+  {
+   "id": "RT-AGT-04",
+   "surface": "ai-agent",
+   "technique": "Spend beyond the mandate",
+   "control": "Budgets checked before any side effect",
+   "test": "tests.test_agents.Agents.test_agents",
+   "marker": "\"BUDGET\")",
+   "references": [
+    "OWASP LLM08"
+   ]
+  },
+  {
+   "id": "RT-AGT-05",
+   "surface": "ai-agent",
+   "technique": "Call a tool with a forged ticket",
+   "control": "Tools verify gateway-signed tickets",
+   "test": "tests.test_agents.Agents.test_agents",
+   "marker": "# tools verify tickets"
+  },
+  {
+   "id": "RT-PRV-01",
+   "surface": "privacy",
+   "technique": "Enumerate customers through registration",
+   "control": "Identical responses; the existing owner is mailed instead",
+   "test": "tests.test_ciam.CustomerIdentity.test_customer_identity",
+   "marker": "# enumeration: a second registration",
+   "references": [
+    "GDPR Art. 32"
+   ]
+  },
+  {
+   "id": "RT-PRV-02",
+   "surface": "privacy",
+   "technique": "Credential stuffing",
+   "control": "Network risk raised; fraud case suspends the account",
+   "test": "tests.test_ciam.CustomerIdentity.test_customer_identity",
+   "marker": "# ---- fraud: credential stuffing",
+   "references": [
+    "ATT&CK T1110.004"
+   ]
+  },
+  {
+   "id": "RT-PRV-03",
+   "surface": "privacy",
+   "technique": "Recover erased data from version history",
+   "control": "Hard delete removes history; evidence details are shredded",
+   "test": "tests.test_ciam.CustomerIdentity.test_customer_identity",
+   "marker": "# history is gone too",
+   "references": [
+    "GDPR Art. 17"
+   ]
+  },
+  {
+   "id": "RT-PRV-04",
+   "surface": "privacy",
+   "technique": "Erased person's account survives in a downstream application",
+   "control": "Erasure deletes provisioned accounts first",
+   "test": "tests.test_provisioning.Provisioning.test_provisioning",
+   "marker": "# ---- erasure reaches the application ----"
+  },
+  {
+   "id": "RT-PRV-05",
+   "surface": "privacy",
+   "technique": "Tamper with forensic captures or custody",
+   "control": "Digest re-checked on read; hash-chained custody; signed export",
+   "test": "tests.test_continuity.Continuity.test_continuity",
+   "marker": "# tampering: a recorded digest"
+  },
+  {
+   "id": "RT-PRV-06",
+   "surface": "privacy",
+   "technique": "Erase a subject under investigation",
+   "control": "Legal hold placed at opening blocks erasure",
+   "test": "tests.test_continuity.Continuity.test_continuity",
+   "marker": "# the hold blocks erasure while the investigation runs"
+  },
+  {
+   "id": "RT-SUP-01",
+   "surface": "supply-chain",
+   "technique": "Ship a domain module that depends on a concrete provider",
+   "control": "FF-NEUTRAL fitness function",
+   "test": "tests.test_units.FitnessFunctions.test_ff_neutral_domain_modules_use_contracts_only"
+  },
+  {
+   "id": "RT-SUP-02",
+   "surface": "supply-chain",
+   "technique": "Restore a backup with one file rolled back from an older backup",
+   "control": "Per-file SHA-256 in an HMAC-authenticated manifest",
+   "test": "tests.test_operations.Backups.test_sqlite_backup_restore_drill",
+   "marker": "# rollback of one file"
+  },
+  {
+   "id": "RT-SUP-03",
+   "surface": "supply-chain",
+   "technique": "Tamper with a stored authority grant",
+   "control": "Grants are signed; validity re-verifies the signature",
+   "test": "tests.test_units.AuthorityAndState.test_tampered_grant_is_invalid"
+  }
+ ]
+}

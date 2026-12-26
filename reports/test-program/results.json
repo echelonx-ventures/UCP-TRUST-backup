@@ -1,0 +1,592 @@
+{
+ "generated_at": "2026-10-06T09:15:44+00:00",
+ "host": "macOS-27.2-arm64-arm-64bit-Mach-O",
+ "python": "3.14.7",
+ "tree": "e7667bf811a63d37206a33cad533f64436d3dc7b50959e67ab16d489bc431ca5",
+ "profiles": [
+  "memory",
+  "production",
+  "alt"
+ ],
+ "chaos": [
+  {
+   "module": "tests.test_chaos",
+   "profile": "memory",
+   "ok": true,
+   "seconds": 0.8,
+   "ran": 8,
+   "tests": [],
+   "tail": ""
+  },
+  {
+   "module": "tests.test_chaos",
+   "profile": "production",
+   "ok": true,
+   "seconds": 20.0,
+   "ran": 8,
+   "tests": [],
+   "tail": ""
+  },
+  {
+   "module": "tests.test_chaos",
+   "profile": "alt",
+   "ok": true,
+   "seconds": 8.5,
+   "ran": 8,
+   "tests": [],
+   "tail": ""
+  }
+ ],
+ "redteam": [
+  {
+   "module": "tests.test_redteam",
+   "profile": "memory",
+   "ok": true,
+   "seconds": 1.9,
+   "ran": 4,
+   "tests": [],
+   "tail": ""
+  },
+  {
+   "module": "tests.test_redteam",
+   "profile": "production",
+   "ok": true,
+   "seconds": 15.9,
+   "ran": 4,
+   "tests": [],
+   "tail": ""
+  },
+  {
+   "module": "tests.test_redteam",
+   "profile": "alt",
+   "ok": true,
+   "seconds": 19.7,
+   "ran": 4,
+   "tests": [],
+   "tail": ""
+  }
+ ],
+ "fairness": {
+  "ok": true,
+  "ran": 6,
+  "evaluations": [
+   {
+    "subject": "custom.model",
+    "decision": "approved",
+    "dataset": "uploaded/1",
+    "records": 200,
+    "verdict": "FAIL",
+    "result": {
+     "segments": {
+      "a": {
+       "n": 100,
+       "favorable": 90,
+       "rate": 0.9,
+       "ci95": [
+        0.8256,
+        0.9448
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      },
+      "b": {
+       "n": 100,
+       "favorable": 50,
+       "rate": 0.5,
+       "ci95": [
+        0.4038,
+        0.5962
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 0.5556,
+       "parity_diff": -0.4,
+       "p_value": 0.0,
+       "adverse_gap": 0.4
+      }
+     },
+     "reference": "a",
+     "breaches": [
+      {
+       "segment": "b",
+       "di_ratio": 0.5556,
+       "adverse_gap": 0.4,
+       "p_value": 0.0,
+       "rule": "four-fifths"
+      }
+     ],
+     "equal_opportunity_gap": null,
+     "false_positive_gap": null,
+     "threshold": 0.8,
+     "max_gap": 0.05,
+     "alpha": 0.05,
+     "min_n": 50,
+     "verdict": "FAIL"
+    }
+   },
+   {
+    "subject": "proofing.ial2",
+    "decision": "not rejected (genuine applicants)",
+    "dataset": "synthetic-proofing/seed-21",
+    "records": 360,
+    "verdict": "PASS",
+    "result": {
+     "segments": {
+      "I-II": {
+       "n": 120,
+       "favorable": 120,
+       "rate": 1.0,
+       "ci95": [
+        0.969,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      },
+      "III-IV": {
+       "n": 120,
+       "favorable": 120,
+       "rate": 1.0,
+       "ci95": [
+        0.969,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      },
+      "V-VI": {
+       "n": 120,
+       "favorable": 120,
+       "rate": 1.0,
+       "ci95": [
+        0.969,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      }
+     },
+     "reference": "I-II",
+     "breaches": [],
+     "equal_opportunity_gap": null,
+     "false_positive_gap": null,
+     "threshold": 0.8,
+     "max_gap": 0.05,
+     "alpha": 0.05,
+     "min_n": 50,
+     "verdict": "PASS"
+    }
+   },
+   {
+    "subject": "risk.F-BEH-02",
+    "decision": "routine sign-in not flagged as unusual",
+    "dataset": "synthetic-logins/seed-31",
+    "records": 600,
+    "verdict": "PASS",
+    "result": {
+     "segments": {
+      "day": {
+       "n": 150,
+       "favorable": 150,
+       "rate": 1.0,
+       "ci95": [
+        0.975,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      },
+      "night-shift": {
+       "n": 150,
+       "favorable": 150,
+       "rate": 1.0,
+       "ci95": [
+        0.975,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      },
+      "on-call": {
+       "n": 150,
+       "favorable": 150,
+       "rate": 1.0,
+       "ci95": [
+        0.975,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      },
+      "weekend": {
+       "n": 150,
+       "favorable": 150,
+       "rate": 1.0,
+       "ci95": [
+        0.975,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      }
+     },
+     "reference": "day",
+     "breaches": [],
+     "equal_opportunity_gap": null,
+     "false_positive_gap": null,
+     "threshold": 0.8,
+     "max_gap": 0.05,
+     "alpha": 0.05,
+     "min_n": 50,
+     "verdict": "PASS"
+    }
+   },
+   {
+    "subject": "screening.matcher",
+    "decision": "not flagged (innocent, birth date known)",
+    "dataset": "synthetic-screening/seed-11-12",
+    "records": 1574,
+    "verdict": "PASS",
+    "result": {
+     "segments": {
+      "anglo": {
+       "n": 258,
+       "favorable": 258,
+       "rate": 1.0,
+       "ci95": [
+        0.9853,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      },
+      "arabic": {
+       "n": 285,
+       "favorable": 274,
+       "rate": 0.9614,
+       "ci95": [
+        0.9322,
+        0.9783
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 0.9614,
+       "parity_diff": -0.0386,
+       "p_value": 0.001432,
+       "adverse_gap": 0.0386
+      },
+      "chinese": {
+       "n": 255,
+       "favorable": 254,
+       "rate": 0.9961,
+       "ci95": [
+        0.9781,
+        0.9993
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 0.9961,
+       "parity_diff": -0.0039,
+       "p_value": 0.314008,
+       "adverse_gap": 0.0039
+      },
+      "korean": {
+       "n": 228,
+       "favorable": 227,
+       "rate": 0.9956,
+       "ci95": [
+        0.9756,
+        0.9992
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 0.9956,
+       "parity_diff": -0.0044,
+       "p_value": 0.286942,
+       "adverse_gap": 0.0044
+      },
+      "hispanic": {
+       "n": 292,
+       "favorable": 287,
+       "rate": 0.9829,
+       "ci95": [
+        0.9605,
+        0.9927
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 0.9829,
+       "parity_diff": -0.0171,
+       "p_value": 0.034731,
+       "adverse_gap": 0.0171
+      },
+      "slavic": {
+       "n": 256,
+       "favorable": 256,
+       "rate": 1.0,
+       "ci95": [
+        0.9852,
+        1.0
+       ],
+       "sufficient": true,
+       "tpr": null,
+       "fpr": null,
+       "di_ratio": 1.0,
+       "parity_diff": 0.0,
+       "p_value": 1.0,
+       "adverse_gap": 0.0
+      }
+     },
+     "reference": "anglo",
+     "breaches": [],
+     "equal_opportunity_gap": null,
+     "false_positive_gap": null,
+     "threshold": 0.8,
+     "max_gap": 0.05,
+     "alpha": 0.05,
+     "min_n": 50,
+     "verdict": "PASS"
+    }
+   }
+  ],
+  "failures": []
+ },
+ "catalog": {
+  "attacks": 54,
+  "by_surface": {
+   "digital": 29,
+   "physical": 7,
+   "privacy": 6,
+   "ai-agent": 5,
+   "device": 4,
+   "supply-chain": 3
+  }
+ },
+ "load": {
+  "users": 2000,
+  "super_node_reports": 1500,
+  "seed_s": 113.6,
+  "in_process": {
+   "decision": {
+    "n": 500,
+    "p50_ms": 1.0,
+    "p95_ms": 1.32,
+    "p99_ms": 4.43,
+    "max_ms": 8.04,
+    "budget_p99_ms": 10.0,
+    "outcomes": {
+     "CHALLENGE": 31,
+     "DENY": 368,
+     "PERMIT": 101
+    }
+   },
+   "graph_reports_to_super_node": {
+    "n": 500,
+    "p50_ms": 0.24,
+    "p95_ms": 0.3,
+    "p99_ms": 0.39,
+    "max_ms": 0.8,
+    "budget_p99_ms": 2.0
+   }
+  },
+  "capacity": {
+   "steps": [
+    {
+     "rate": 100,
+     "ok": true,
+     "result": {
+      "target_rps": 100,
+      "achieved_rps": 100.0,
+      "duration_s": 20.0,
+      "requests": 2000,
+      "error_rate": 0.0,
+      "statuses": {
+       "200": 2000
+      },
+      "decision": {
+       "n": 1694,
+       "p50_ms": 8.4,
+       "p95_ms": 18.1,
+       "p99_ms": 28.47,
+       "max_ms": 57.77
+      },
+      "read": {
+       "n": 208,
+       "p50_ms": 8.41,
+       "p95_ms": 16.54,
+       "p99_ms": 20.0,
+       "max_ms": 27.25
+      },
+      "login": {
+       "n": 98,
+       "p50_ms": 43.42,
+       "p95_ms": 57.09,
+       "p99_ms": 63.58,
+       "max_ms": 63.75
+      }
+     },
+     "breaches": []
+    },
+    {
+     "rate": 150,
+     "ok": true,
+     "result": {
+      "target_rps": 150,
+      "achieved_rps": 149.8,
+      "duration_s": 20.0,
+      "requests": 3000,
+      "error_rate": 0.0,
+      "statuses": {
+       "200": 3000
+      },
+      "decision": {
+       "n": 2543,
+       "p50_ms": 7.61,
+       "p95_ms": 17.59,
+       "p99_ms": 32.0,
+       "max_ms": 62.06
+      },
+      "read": {
+       "n": 310,
+       "p50_ms": 7.11,
+       "p95_ms": 16.32,
+       "p99_ms": 24.62,
+       "max_ms": 34.7
+      },
+      "login": {
+       "n": 147,
+       "p50_ms": 42.62,
+       "p95_ms": 56.77,
+       "p99_ms": 61.91,
+       "max_ms": 72.08
+      }
+     },
+     "breaches": []
+    },
+    {
+     "rate": 225,
+     "ok": false,
+     "result": {
+      "target_rps": 225,
+      "achieved_rps": 224.9,
+      "duration_s": 20.0,
+      "requests": 4500,
+      "error_rate": 0.01533,
+      "statuses": {
+       "200": 4431,
+       "429": 69
+      },
+      "decision": {
+       "n": 3819,
+       "p50_ms": 22.36,
+       "p95_ms": 69.63,
+       "p99_ms": 97.82,
+       "max_ms": 193.01
+      },
+      "read": {
+       "n": 465,
+       "p50_ms": 17.31,
+       "p95_ms": 50.25,
+       "p99_ms": 68.05,
+       "max_ms": 83.99
+      },
+      "login": {
+       "n": 216,
+       "p50_ms": 45.47,
+       "p95_ms": 74.82,
+       "p99_ms": 96.89,
+       "max_ms": 151.22
+      }
+     },
+     "breaches": [
+      "error rate 1.5330% > 0.1%"
+     ]
+    }
+   ],
+   "max_sustained_rps": 150
+  },
+  "http": {
+   "target_rps": 100,
+   "achieved_rps": 100.0,
+   "duration_s": 20.0,
+   "requests": 2000,
+   "error_rate": 0.0,
+   "statuses": {
+    "200": 2000
+   },
+   "decision": {
+    "n": 1694,
+    "p50_ms": 8.4,
+    "p95_ms": 18.1,
+    "p99_ms": 28.47,
+    "max_ms": 57.77
+   },
+   "read": {
+    "n": 208,
+    "p50_ms": 8.41,
+    "p95_ms": 16.54,
+    "p99_ms": 20.0,
+    "max_ms": 27.25
+   },
+   "login": {
+    "n": 98,
+    "p50_ms": 43.42,
+    "p95_ms": 57.09,
+    "p99_ms": 63.58,
+    "max_ms": 63.75
+   }
+  },
+  "breaches": [],
+  "ok": true
+ }
+}

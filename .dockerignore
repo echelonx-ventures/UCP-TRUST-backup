@@ -1,0 +1,10 @@
+.git
+.venv
+.devinfra
+**/__pycache__
+**/*.pyc
+architecture
+modules/tests
+conformance
+scripts
+deploy/helm

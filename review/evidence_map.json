@@ -1,0 +1,467 @@
+{
+  "CCS-01": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/identity/service.py"
+    ],
+    "tests": [
+      "tests.test_units.AuthorityAndState.test_illegal_transitions_and_unique_identifiers"
+    ],
+    "note": "Principals with unique identifiers; non-human principals need an accountable party."
+  },
+  "CCS-02": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/authentication/service.py",
+      "modules/ucp/authentication/webauthn.py"
+    ],
+    "tests": [
+      "tests.test_security.Passkeys.test_passkeys",
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle"
+    ],
+    "note": "Passkeys (AAL2/AAL3), TOTP, device keys; critical actions require a phishing-resistant session."
+  },
+  "CCS-03": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/authority/service.py",
+      "modules/ucp/entitlements/service.py",
+      "modules/ucp/decision/service.py"
+    ],
+    "tests": [
+      "tests.test_units.AuthorityAndState.test_attenuation",
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle"
+    ],
+    "note": "Signed authority chains with attenuation, scope ceilings, time-bound grants."
+  },
+  "CCS-04": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/governance/service.py"
+    ],
+    "tests": [
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle"
+    ],
+    "note": "Certification campaigns and mover reviews."
+  },
+  "CCS-05": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/governance/service.py",
+      "modules/ucp/provisioning/service.py"
+    ],
+    "tests": [
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle",
+      "tests.test_provisioning.Provisioning.test_provisioning"
+    ],
+    "note": "Leaver revokes sessions, grants, keys; downstream accounts disabled at once (SCIM)."
+  },
+  "CCS-06": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/entitlements/service.py"
+    ],
+    "tests": [
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle"
+    ],
+    "note": "SoD rules on assignment; second-person approvals across domains."
+  },
+  "CCS-07": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/authority/service.py",
+      "modules/ucp/machine/service.py",
+      "modules/ucp/privileged/service.py"
+    ],
+    "tests": [
+      "tests.test_workloads.Workloads.test_workloads",
+      "tests.test_governance_plus.GovernancePlus.test_governance_services"
+    ],
+    "note": "Just-in-time elevation to privileged roles: eligibility lists, approval by someone else, segregation of duties checked first, grants that expire by themselves; secrets broker; break-glass with quorum. Session recording is an obligation the application must apply (RECORD_SESSION); the platform does not capture sessions itself, and human credentials are not vaulted."
+  },
+  "CCS-08": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/evidence/service.py",
+      "modules/ucp/app/relay.py",
+      "modules/ucp/audit/service.py"
+    ],
+    "tests": [
+      "tests.test_chaos.Chaos.test_3_evidence_once_after_crash",
+      "tests.test_governance_plus.GovernancePlus.test_governance_services"
+    ],
+    "note": "Hash-chained ledger, signed seals, at-most-once evidence per outbox entry; auditor engagements export self-verifying packages (records, chain links, seal, signed manifest)."
+  },
+  "CCS-09": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/core/telemetry.py",
+      "modules/ucp/api/http.py",
+      "modules/ucp/audit/service.py"
+    ],
+    "tests": [
+      "tests.test_operations.Operations.test_metrics_tracing_readiness_jobs",
+      "tests.test_governance_plus.GovernancePlus.test_governance_services"
+    ],
+    "note": "Metrics, traces, structured logs; continuous audit rules over the evidence ledger raise findings (thresholds per actor and window) that are closed by someone other than their subject. No SIEM integration or anomaly detection."
+  },
+  "CCS-10": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/notifications/service.py",
+      "modules/ucp/provisioning/service.py",
+      "modules/ucp/ops/archive.py"
+    ],
+    "tests": [
+      "tests.test_operations.Backups.test_archive_integrity"
+    ],
+    "note": "Secrets, contact addresses, credential claims and backups are encrypted by the platform; store-level encryption at rest is the database's (shared)."
+  },
+  "CCS-11": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/api/http.py"
+    ],
+    "tests": [
+      "tests.test_security.Tls.test_tls",
+      "tests.test_security.Tls.test_mutual_tls"
+    ],
+    "note": "TLS 1.2+ with forward-secret AEAD only, HSTS, optional mutual TLS, certificate rotation."
+  },
+  "CCS-12": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "contracts/infrastructure/ucp_contracts.py",
+      "adapters/infrastructure/pkcs11/ucp_pkcs11/keys.py"
+    ],
+    "tests": [
+      "tests.test_units.AuthorityAndState.test_tampered_grant_is_invalid"
+    ],
+    "note": "KeyManager contract with PKCS#11 HSM provider (CT-KMS suite). Key ceremonies are organizational."
+  },
+  "CCS-13": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/consent/service.py",
+      "modules/ucp/decision/service.py"
+    ],
+    "tests": [
+      "tests.test_ciam.CustomerIdentity.test_customer_identity"
+    ],
+    "note": "Per-purpose consent with signed receipts, lawful-basis records, the decision compliance gate."
+  },
+  "CCS-14": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/provisioning/service.py",
+      "modules/ucp/credentials/service.py"
+    ],
+    "tests": [
+      "tests.test_provisioning.Provisioning.test_provisioning",
+      "tests.test_credentials.Credentials.test_credentials"
+    ],
+    "note": "Attribute allow-lists for downstream applications, selective disclosure of credentials; no general purpose registry for every attribute."
+  },
+  "CCS-15": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/privacy/service.py"
+    ],
+    "tests": [
+      "tests.test_ciam.CustomerIdentity.test_customer_identity",
+      "tests.test_provisioning.Provisioning.test_provisioning"
+    ],
+    "note": "Access, portability, erasure (with history), rectification, restriction; deadlines per jurisdiction."
+  },
+  "CCS-16": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/privacy/service.py",
+      "modules/ucp/credentials/service.py",
+      "modules/ucp/notifications/service.py"
+    ],
+    "tests": [
+      "tests.test_ciam.CustomerIdentity.test_customer_identity"
+    ],
+    "note": "Hard deletion and crypto-shredding on erasure; purges of expired offers and delivery payloads. No general retention-schedule engine."
+  },
+  "CCS-17": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/app/container.py",
+      "contracts/infrastructure/ucp_contracts.py"
+    ],
+    "tests": [
+      "tests.test_redteam.RedTeam.test_digital_attacks"
+    ],
+    "note": "Sovereign domain on every call; stores report placement (CT-AGG-05). Cross-sovereign transfer approval is not implemented."
+  },
+  "CCS-18": {
+    "status": "NOT_IMPLEMENTED",
+    "code": [
+      "modules/ucp/jurisdiction/service.py"
+    ],
+    "tests": [],
+    "note": "Notification deadlines exist as jurisdiction parameters only; no breach workflow."
+  },
+  "CCS-19": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/privacy/service.py"
+    ],
+    "tests": [
+      "tests.test_ciam.CustomerIdentity.test_customer_identity"
+    ],
+    "note": "Data-asset (processor) registry; no full records of processing activities."
+  },
+  "CCS-20": {
+    "status": "ORGANIZATIONAL",
+    "code": [],
+    "tests": [],
+    "note": "Impact assessments are organizational; no workflow in this repository."
+  },
+  "CCS-21": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/privacy/service.py",
+      "modules/ucp/consent/service.py",
+      "modules/ucp/provisioning/service.py"
+    ],
+    "tests": [
+      "tests.test_provisioning.Provisioning.test_provisioning"
+    ],
+    "note": "Processor registry, withdrawal propagation to processors, provisioning targets registered as assets. Contracts are organizational."
+  },
+  "CCS-22": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/policy/service.py",
+      "modules/ucp/localization/service.py",
+      "modules/ucp/jurisdiction/service.py",
+      "modules/ucp/config/service.py",
+      "modules/ucp/registry/service.py"
+    ],
+    "tests": [
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle",
+      "tests.test_continuity.Continuity.test_continuity",
+      "tests.test_governance_plus.GovernancePlus.test_governance_services"
+    ],
+    "note": "Policy lifecycle with approval SoD; legal texts and parameter overrides approved by a second person; configuration and feature-flag changes need a second person, with history and rollback; kill switch without approval; signed registry snapshots pin what decisions depend on."
+  },
+  "CCS-23": {
+    "status": "PARTIAL",
+    "code": [
+      "conformance/run_all.py",
+      "conformance/redteam/catalog.json"
+    ],
+    "tests": [
+      "tests.test_redteam.RedTeam.test_http_fuzz",
+      "tests.test_units.FitnessFunctions.test_ff_neutral_domain_modules_use_contracts_only"
+    ],
+    "note": "Conformance suites, fuzzing, mutation testing, fitness functions. No SAST, SBOM or signed build provenance in this repository."
+  },
+  "CCS-24": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/devices/ota.py"
+    ],
+    "tests": [
+      "tests.test_devices.Devices.test_devices"
+    ],
+    "note": "Device firmware with dual signatures, waves, anti-rollback. Platform patching is organizational."
+  },
+  "CCS-25": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/forensics/service.py",
+      "modules/ucp/fraud/service.py"
+    ],
+    "tests": [
+      "tests.test_continuity.Continuity.test_continuity"
+    ],
+    "note": "Investigations with legal hold, custody chain and signed export; no incident-response runbooks."
+  },
+  "CCS-26": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/backup.py",
+      "modules/ucp/continuity/service.py",
+      "deploy/helm/ucp-trust"
+    ],
+    "tests": [
+      "tests.test_operations.Backups.test_sqlite_backup_restore_drill",
+      "tests.test_continuity.Continuity.test_continuity"
+    ],
+    "note": "Encrypted backups with restore drills; continuity plans for critical roles; replicas and disruption budgets."
+  },
+  "CCS-27": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/devices/service.py",
+      "modules/ucp/machine/service.py",
+      "modules/ucp/privacy/service.py"
+    ],
+    "tests": [
+      "tests.test_devices.Devices.test_devices",
+      "tests.test_workloads.Workloads.test_workloads"
+    ],
+    "note": "Registries of devices, workloads and data assets."
+  },
+  "CCS-28": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/devices/service.py"
+    ],
+    "tests": [
+      "tests.test_devices.Devices.test_devices"
+    ],
+    "note": "Device attestation and posture; policy as code. No configuration benchmark scanning."
+  },
+  "CCS-29": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/decision/service.py",
+      "modules/ucp/assurance/fairness.py"
+    ],
+    "tests": [
+      "tests.test_fairness.Evaluations.test_screening",
+      "tests.test_fairness.Evaluations.test_proofing"
+    ],
+    "note": "Every decision carries reasons and evidence; fairness evaluations recorded as evidence. A contest path for customers is not built."
+  },
+  "CCS-30": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/physical/"
+    ],
+    "tests": [
+      "tests.test_physical.PhysicalAccess.test_physical_access",
+      "tests.test_chaos.Chaos.test_6_edge_disconnect"
+    ],
+    "note": "Digital keys, edge locks with offline bounds, life-safety egress, threat levels, visits."
+  },
+  "CCS-31": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/proofing/service.py"
+    ],
+    "tests": [
+      "tests.test_ciam.CustomerIdentity.test_customer_identity",
+      "tests.test_fairness.Evaluations.test_proofing"
+    ],
+    "note": "IAL2 via document and biometrics or a high-assurance credential; manual review with SoD."
+  },
+  "CCS-32": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/authentication/service.py"
+    ],
+    "tests": [
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle"
+    ],
+    "note": "Idle and absolute timeouts, revocation, step-up, risk-based challenges."
+  },
+  "CCS-33": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/risk/service.py",
+      "modules/ucp/compliance/service.py"
+    ],
+    "tests": [
+      "tests.test_units.RiskMath.test_treatment_matrix",
+      "tests.test_governance_plus.GovernancePlus.test_governance_services"
+    ],
+    "note": "Runtime risk engine; no compliance risk register. Automated control tests and per-regime posture (not a risk register)."
+  },
+  "CCS-34": {
+    "status": "ORGANIZATIONAL",
+    "code": [],
+    "tests": [],
+    "note": "Training evidence is organizational."
+  },
+  "CCS-35": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/registration/service.py",
+      "modules/ucp/jurisdiction/service.py"
+    ],
+    "tests": [
+      "tests.test_ciam.CustomerIdentity.test_customer_identity"
+    ],
+    "note": "Age by jurisdiction; guardian consent with a recorded relationship."
+  },
+  "CCS-36": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/physical/access.py",
+      "modules/ucp/privileged/service.py"
+    ],
+    "tests": [
+      "tests.test_physical.PhysicalAccess.test_physical_access",
+      "tests.test_governance_plus.GovernancePlus.test_governance_services"
+    ],
+    "note": "Emergency responder access at sites; digital break-glass: emergency profiles with custodians and a quorum of at least two, no self-approval, time-limited grants with the segregation-of-duties waiver recorded, custodians notified, BREAK_GLASS evidence, mandatory review within 72 hours by someone who neither used nor approved it, overdue reviews reported (and failing control PA-01)."
+  },
+  "CCS-37": {
+    "status": "NOT_IMPLEMENTED",
+    "code": [],
+    "tests": [],
+    "note": "No tokenization service."
+  },
+  "CCS-38": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/tenancy/service.py",
+      "modules/ucp/app/container.py"
+    ],
+    "tests": [
+      "tests.test_redteam.RedTeam.test_digital_attacks"
+    ],
+    "note": "Tenant on every store key (CT-AGG-03), tenant keys, cross-tenant sessions refused."
+  },
+  "CCS-39": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/core/signed_request.py"
+    ],
+    "tests": [
+      "tests.test_chaos.Chaos.test_5_clock_skew_and_replay"
+    ],
+    "note": "Skew windows and monotonic checks; no trusted-time provider."
+  },
+  "CCS-40": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/consent/service.py",
+      "modules/ucp/provisioning/service.py"
+    ],
+    "tests": [
+      "tests.test_provisioning.Provisioning.test_provisioning"
+    ],
+    "note": "Withdrawal published to processors; erasure deletes downstream accounts; acknowledgements from external processors are manual."
+  },
+  "CCS-41": {
+    "status": "IMPLEMENTED",
+    "code": [
+      "modules/ucp/authentication/factors.py",
+      "modules/ucp/api/http.py"
+    ],
+    "tests": [
+      "tests.test_security.RateLimits.test_limits",
+      "tests.test_workforce_e2e.WorkforceE2E.test_workforce_lifecycle"
+    ],
+    "note": "Password rules, lockout, rate limits per address and username, session timeouts."
+  },
+  "CCS-42": {
+    "status": "PARTIAL",
+    "code": [
+      "modules/ucp/devices/ota.py",
+      "modules/ucp/machine/service.py"
+    ],
+    "tests": [
+      "tests.test_devices.Devices.test_devices",
+      "tests.test_workloads.Workloads.test_workloads"
+    ],
+    "note": "Firmware signatures and workload artifact attestation; no SBOM or provenance for the platform itself."
+  }
+}

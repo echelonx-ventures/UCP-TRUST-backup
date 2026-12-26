@@ -1,0 +1,177 @@
+{
+ "users": 2000,
+ "super_node_reports": 1500,
+ "seed_s": 113.6,
+ "in_process": {
+  "decision": {
+   "n": 500,
+   "p50_ms": 1.0,
+   "p95_ms": 1.32,
+   "p99_ms": 4.43,
+   "max_ms": 8.04,
+   "budget_p99_ms": 10.0,
+   "outcomes": {
+    "CHALLENGE": 31,
+    "DENY": 368,
+    "PERMIT": 101
+   }
+  },
+  "graph_reports_to_super_node": {
+   "n": 500,
+   "p50_ms": 0.24,
+   "p95_ms": 0.3,
+   "p99_ms": 0.39,
+   "max_ms": 0.8,
+   "budget_p99_ms": 2.0
+  }
+ },
+ "capacity": {
+  "steps": [
+   {
+    "rate": 100,
+    "ok": true,
+    "result": {
+     "target_rps": 100,
+     "achieved_rps": 100.0,
+     "duration_s": 20.0,
+     "requests": 2000,
+     "error_rate": 0.0,
+     "statuses": {
+      "200": 2000
+     },
+     "decision": {
+      "n": 1694,
+      "p50_ms": 8.4,
+      "p95_ms": 18.1,
+      "p99_ms": 28.47,
+      "max_ms": 57.77
+     },
+     "read": {
+      "n": 208,
+      "p50_ms": 8.41,
+      "p95_ms": 16.54,
+      "p99_ms": 20.0,
+      "max_ms": 27.25
+     },
+     "login": {
+      "n": 98,
+      "p50_ms": 43.42,
+      "p95_ms": 57.09,
+      "p99_ms": 63.58,
+      "max_ms": 63.75
+     }
+    },
+    "breaches": []
+   },
+   {
+    "rate": 150,
+    "ok": true,
+    "result": {
+     "target_rps": 150,
+     "achieved_rps": 149.8,
+     "duration_s": 20.0,
+     "requests": 3000,
+     "error_rate": 0.0,
+     "statuses": {
+      "200": 3000
+     },
+     "decision": {
+      "n": 2543,
+      "p50_ms": 7.61,
+      "p95_ms": 17.59,
+      "p99_ms": 32.0,
+      "max_ms": 62.06
+     },
+     "read": {
+      "n": 310,
+      "p50_ms": 7.11,
+      "p95_ms": 16.32,
+      "p99_ms": 24.62,
+      "max_ms": 34.7
+     },
+     "login": {
+      "n": 147,
+      "p50_ms": 42.62,
+      "p95_ms": 56.77,
+      "p99_ms": 61.91,
+      "max_ms": 72.08
+     }
+    },
+    "breaches": []
+   },
+   {
+    "rate": 225,
+    "ok": false,
+    "result": {
+     "target_rps": 225,
+     "achieved_rps": 224.9,
+     "duration_s": 20.0,
+     "requests": 4500,
+     "error_rate": 0.01533,
+     "statuses": {
+      "200": 4431,
+      "429": 69
+     },
+     "decision": {
+      "n": 3819,
+      "p50_ms": 22.36,
+      "p95_ms": 69.63,
+      "p99_ms": 97.82,
+      "max_ms": 193.01
+     },
+     "read": {
+      "n": 465,
+      "p50_ms": 17.31,
+      "p95_ms": 50.25,
+      "p99_ms": 68.05,
+      "max_ms": 83.99
+     },
+     "login": {
+      "n": 216,
+      "p50_ms": 45.47,
+      "p95_ms": 74.82,
+      "p99_ms": 96.89,
+      "max_ms": 151.22
+     }
+    },
+    "breaches": [
+     "error rate 1.5330% > 0.1%"
+    ]
+   }
+  ],
+  "max_sustained_rps": 150
+ },
+ "http": {
+  "target_rps": 100,
+  "achieved_rps": 100.0,
+  "duration_s": 20.0,
+  "requests": 2000,
+  "error_rate": 0.0,
+  "statuses": {
+   "200": 2000
+  },
+  "decision": {
+   "n": 1694,
+   "p50_ms": 8.4,
+   "p95_ms": 18.1,
+   "p99_ms": 28.47,
+   "max_ms": 57.77
+  },
+  "read": {
+   "n": 208,
+   "p50_ms": 8.41,
+   "p95_ms": 16.54,
+   "p99_ms": 20.0,
+   "max_ms": 27.25
+  },
+  "login": {
+   "n": 98,
+   "p50_ms": 43.42,
+   "p95_ms": 57.09,
+   "p99_ms": 63.58,
+   "max_ms": 63.75
+  }
+ },
+ "breaches": [],
+ "ok": true
+}

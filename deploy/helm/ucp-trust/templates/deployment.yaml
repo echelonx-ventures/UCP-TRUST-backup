@@ -1,0 +1,78 @@
+{{- include "ucp.check" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ucp.name" . }}
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+spec:
+  replicas: {{ if eq .Values.profile "sqlite" }}1{{ else }}{{ .Values.replicas }}{{ end }}
+  {{- if eq .Values.profile "sqlite" }}
+  strategy: {type: Recreate}          # one writer on the volume at a time
+  {{- end }}
+  selector:
+    matchLabels: {{- include "ucp.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ucp.selector" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "ucp.name" . }}
+      automountServiceAccountToken: false
+      securityContext: {{- include "ucp.podSecurity" . | nindent 8 }}
+      terminationGracePeriodSeconds: 30
+      {{- if eq .Values.profile "production" }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "ucp.selector" . | nindent 14 }}
+      {{- end }}
+      containers:
+        - name: ucp
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--host", "0.0.0.0", "--port", "8080"]
+          ports: [{name: http, containerPort: 8080}]
+          env: {{- include "ucp.env" . | nindent 12 }}
+          envFrom:
+            - secretRef: {name: {{ include "ucp.secret" . }}}
+          securityContext: {{- include "ucp.containerSecurity" . | nindent 12 }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          startupProbe:
+            httpGet: {path: /v1/health, port: http, scheme: {{ include "ucp.scheme" . }}}
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /v1/health, port: http, scheme: {{ include "ucp.scheme" . }}}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /v1/ready, port: http, scheme: {{ include "ucp.scheme" . }}}
+            periodSeconds: 5
+            failureThreshold: 2
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            {{- if eq .Values.profile "sqlite" }}
+            - {name: data, mountPath: /data}
+            {{- end }}
+            {{- if .Values.tls.secretName }}
+            - {name: tls, mountPath: /etc/ucp/tls, readOnly: true}
+            {{- end }}
+            {{- if .Values.tls.clientCASecretName }}
+            - {name: client-ca, mountPath: /etc/ucp/client-ca, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 256Mi}
+        {{- if eq .Values.profile "sqlite" }}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ include "ucp.name" . }}-data}
+        {{- end }}
+        {{- if .Values.tls.secretName }}
+        - name: tls
+          secret: {secretName: {{ .Values.tls.secretName }}}
+        {{- end }}
+        {{- if .Values.tls.clientCASecretName }}
+        - name: client-ca
+          secret: {secretName: {{ .Values.tls.clientCASecretName }}}
+        {{- end }}

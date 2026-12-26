@@ -1,0 +1,6 @@
+seeded 2000 users in 113.6 s
+in-process decision   p50 1.0 p99 4.43 ms (budget 10)   outcomes {'CHALLENGE': 31, 'DENY': 368, 'PERMIT': 101}
+graph super-node      p50 0.24 p99 0.39 ms (budget 2)
+HTTP 100.0/100 rps  errors 0.000%  decision p99 28.47 ms  read p99 20.0 ms  login p99 63.58 ms
+max sustained rate within SLOs: 150 rps
+PASS

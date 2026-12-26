@@ -1,0 +1,62 @@
+# Production profile on one machine: PostgreSQL, Redis, the server with a development SoftHSM token, the scheduled
+# jobs, and an OpenTelemetry collector that prints traces. Secrets come from deploy/.env (see deploy/env.example).
+#   docker compose -f deploy/compose.yaml --env-file deploy/.env up --build
+name: ucp-trust
+
+x-ucp: &ucp
+  build: {context: .., dockerfile: deploy/Dockerfile, args: {INSTALL_SOFTHSM: "true"}}
+  image: ucp-trust:0.9.0-hsm
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  volumes: [softhsm:/var/lib/ucp-hsm/tokens]
+  environment:
+    UCP_PROFILE: production
+    UCP_PG_DSN: postgresql://ucp:${POSTGRES_PASSWORD:?}@postgres:5432/ucp
+    UCP_REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+    UCP_PKCS11_MODULE: /usr/lib/softhsm/libsofthsm2.so
+    UCP_PKCS11_TOKEN: ucp
+    UCP_PKCS11_PIN: ${UCP_PKCS11_PIN:?}
+    UCP_PKCS11_SO_PIN: ${UCP_PKCS11_SO_PIN:?}
+    SOFTHSM2_CONF: /var/lib/ucp-hsm/tokens/softhsm2.conf
+    UCP_PLATFORM_KEY: ${UCP_PLATFORM_KEY:?}
+    UCP_METRICS_TOKEN: ${UCP_METRICS_TOKEN:?}
+    UCP_BACKUP_KEY: ${UCP_BACKUP_KEY:?}
+    UCP_RP_ORIGIN: ${UCP_RP_ORIGIN:-https://id.localhost}
+    UCP_OTLP_ENDPOINT: http://otel-collector:4318
+    UCP_LOG_FORMAT: json
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment: {POSTGRES_USER: ucp, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?}", POSTGRES_DB: ucp}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD", "pg_isready", "-U", "ucp"], interval: 3s, retries: 20}
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?}", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    healthcheck: {test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:?}", "ping"], interval: 3s, retries: 20}
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.110.0
+    command: ["--config=/etc/otel.yaml"]
+    volumes: [./otel-collector.yaml:/etc/otel.yaml:ro]
+
+  ucp:
+    <<: *ucp
+    command: ["--host", "0.0.0.0", "--port", "8080"]
+    ports: ["127.0.0.1:8080:8080"]
+
+  jobs:
+    <<: *ucp
+    entrypoint: ["sh", "-c", "while true; do python /app/modules/serve.py --run-jobs-once; sleep 300; done"]
+    healthcheck: {disable: true}
+    depends_on: {ucp: {condition: service_healthy}}
+
+volumes: {pgdata: {}, redisdata: {}, softhsm: {}}

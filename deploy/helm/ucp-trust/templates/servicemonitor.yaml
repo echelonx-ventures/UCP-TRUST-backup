@@ -1,0 +1,19 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "ucp.name" . }}
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "ucp.selector" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      scheme: {{ include "ucp.scheme" . | lower }}
+      {{- if .Values.tls.secretName }}
+      tlsConfig: {insecureSkipVerify: false, serverName: {{ include "ucp.name" . }}}
+      {{- end }}
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+      bearerTokenSecret: {name: {{ include "ucp.secret" . }}, key: UCP_METRICS_TOKEN}
+{{- end }}
