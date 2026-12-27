@@ -8,7 +8,7 @@
 --no-skips      a skipped test counts as a failure: for places where everything needed is installed
 --except NAME   leave a file out (repeatable)
 
-Tests that measure time run alone at the end. Exit status 0 only if every file ran at least one test and all passed.
+Tests that measure time, or cut every database connection on purpose, run alone at the end. Exit status 0 only if every file ran at least one test and all passed.
 """
 import argparse
 import concurrent.futures
@@ -20,7 +20,7 @@ import sys
 import time
 
 MODULES = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "modules"))
-ALONE = ("test_load", "test_scale")
+ALONE = ("test_chaos", "test_load", "test_scale")
 BROWSER = "test_console_browser"
 LIMIT_S = 600
 
@@ -30,7 +30,7 @@ def run(name: str) -> dict:
     if env.get("UCP_PROFILE") in ("production", "alt"):          # stores of its own, so files cannot disturb each other
         env["UCP_PG_SCHEMA"] = env["UCP_MYSQL_SCHEMA"] = f"t_{os.getpid()}_{name[5:]}"[:50]
     try:
-        r = subprocess.run([sys.executable, "-m", "unittest", "-v", f"tests.{name}"], cwd=MODULES, env=env, capture_output=True, text=True, timeout=LIMIT_S)
+        r = subprocess.run([sys.executable, "-W", "ignore::ResourceWarning", "-m", "unittest", "-v", f"tests.{name}"], cwd=MODULES, env=env, capture_output=True, text=True, timeout=LIMIT_S)
         out, code = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired as e:
         out, code = "".join(x.decode(errors="replace") if isinstance(x, bytes) else x or "" for x in (e.stdout, e.stderr)) + f"\nstopped after {LIMIT_S} s", 1

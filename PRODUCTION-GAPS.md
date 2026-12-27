@@ -34,6 +34,7 @@ How to read this list:
 | D17 | ~~P2~~ **Fixed** | A crashed server process can keep the event-queue lease for up to 10 seconds. | Events and evidence are delayed, not lost. `test_scale` waits only 2.5 seconds, so it fails now and then on a busy machine. | `modules/ucp/app/relay.py:39` | Proven on the original code | S |
 | D18 | ~~P0~~ **Fixed** | On PostgreSQL, requests of one company fought over the end of its evidence record. | With 120 requests at once, about two of three answered 500. Found while testing the connection limit. | `modules/ucp/evidence/service.py` | Proven | S |
 | D19 | ~~P1~~ **Fixed** | A password that was refused as too weak used the enrollment code up. | A new person was stuck after one mistake and needed a new code. | `modules/ucp/authentication/service.py` | Proven | S |
+| D20 | ~~P1~~ **Fixed** | Tokenization (replacing card or ID numbers with stand-ins) asked for a key in a place that does not exist. | Every use failed with a 500. It had no tests; found while setting up the automated tests. | `modules/ucp/privacy/tokenization.py` | Proven | S |
 
 **What was fixed.** D1 and D2: requests no longer send security events themselves; each server process has a background
 thread that does. D3: every change to access now takes effect at once in every server process, cached entries end when a
@@ -105,7 +106,7 @@ event queue is taken over at once. Tests: `modules/tests/test_upkeep.py`, and ne
 | # | Pri | Gap | Basis | Size |
 |---|---|---|---|---|
 | O1 | P0 | Nothing is deployed: no domain, cloud environment, image registry, TLS setup or ingress template. | Read | M |
-| O2 | P0 | No automated build, test or release pipeline. That is how D1 and D3 got in after the last recorded passing run. | Read | S–M |
+| O2 | P0 | **Partly fixed.** `.github/workflows/tests.yml` runs all tests for every push, also on PostgreSQL, in Chrome and in the container image. **It has not run on GitHub yet:** GitHub refuses to start jobs because of a billing problem on the account. The same steps pass in Linux containers on this Mac. Still missing: a release pipeline, and blocking a merge when tests fail (GitHub offers that for private repositories only on a paid plan). | Proven | S–M |
 | O3 | P0 | The production profile needs a hardware security module. Helm's default points at SoftHSM, which its default image does not include. A cloud KMS or HSM must be chosen and tested. | Read | M, EXT |
 | O4 | ~~P1~~ **Fixed** | Databases are upgraded in recorded steps when a new release starts, or by hand (`UCP_AUTO_MIGRATE=off`, then `serve.py --migrate`). The previous release keeps working on the upgraded database. | Proven | M |
 | O5 | ~~P1~~ **Fixed** | Old sign-ins, old versions, events and key-use logs are deleted daily, with periods set on screen. Evidence records stay for ever by design; their details can be deleted after a set time. | Proven | M–L |
@@ -114,7 +115,7 @@ event queue is taken over at once. Tests: `modules/tests/test_upkeep.py`, and ne
 | O8 | P1 | Backups go to one volume in the same cluster: no off-site copy, point-in-time recovery or tested regional failover. | Read | M |
 | O9 | P1 | Metrics and traces are produced, but there are no alerts, dashboards, on-call setup or runbooks. The sample collector only prints traces. | Read | M |
 | O10 | P1 | Load was measured only on SQLite on one Mac: 150 requests per second passed and 225 failed. The production stack has no load result. | Existing report | M |
-| O11 | P2 | The Helm network policy allows outbound traffic only to `10.0.0.0/8`, so public SCIM and KMS services are blocked by default. Email now has its own rule. The changed Helm chart has not been rendered or installed: Helm is not on this Mac. | Read | S |
+| O11 | P2 | The Helm network policy allows outbound traffic only to `10.0.0.0/8`, so public SCIM and KMS services are blocked by default. Email now has its own rule. The chart renders and passes its tests, but has never been installed in a cluster. | Read | S |
 | O12 | P2 | Dependencies are version ranges with no lock file. No vulnerability scan, software bill of materials or signed images. | Read | S |
 
 ## 5. Partial: security, legal and trust
@@ -149,7 +150,7 @@ succession and forensics modules, so those may hold defects not listed here.
 
 ## 7. Recommended order
 
-1. **Make it safe (P0 defects).** D1, D2, D3, D6 and D7 are done. Add the pipeline (O2) so they stay fixed.
+1. **Make it safe (P0 defects).** D1, D2, D3, D6 and D7 are done. Get the automated tests running on GitHub (O2) so they stay fixed.
 2. **Pick one product.** I recommend workforce sign-in plus access approvals and audit evidence, for small and mid-size
    companies. It is the most complete path and already has console screens. Turn off identity proofing, screening,
    buildings, vehicles, drones and inheritance until they have real vendors. That removes D4 and D5 from the launch.
