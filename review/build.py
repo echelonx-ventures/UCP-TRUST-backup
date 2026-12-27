@@ -129,7 +129,7 @@ def repo_status(controls: str, ev: dict) -> str:
     if not statuses:
         return "—"
     worst = max(statuses, key=lambda s: RANK[s])
-    return worst if len(set(statuses)) == 1 else f"{worst} ({', '.join(f'{c} {ev[c]['status'].lower()}' for c in codes if c in ev)})"
+    return worst if len(set(statuses)) == 1 else f"{worst} (" + ", ".join(f"{c} {ev[c]['status'].lower()}" for c in codes if c in ev) + ")"
 
 
 EXTRA_QUESTIONS = [

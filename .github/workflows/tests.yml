@@ -1,0 +1,106 @@
+# Runs for every push, so a pull request shows the result of its latest commit, and main is checked after a merge. Nothing here deploys anything or needs a secret.
+name: Tests
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:                        # a newer push replaces the run of the older one, except on main
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  unit:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]    # the oldest supported version, and the one in the container image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: "${{ matrix.python }}"}
+      - run: pip install -q "signxml>=4"          # checks our SAML signatures independently
+      - name: Policy engine, encodings and provider contracts
+        run: |
+          python policy/conformance/run.py
+          python conformance/encoding/run.py
+          python conformance/infrastructure/run.py memory
+          python conformance/infrastructure/run.py sqlite
+      - name: Tests
+        run: python scripts/run_tests.py
+
+  production-stack:
+    name: Tests on PostgreSQL, Redis and a key module
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: {POSTGRES_USER: ucp, POSTGRES_PASSWORD: ci-only, POSTGRES_DB: ucp}
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd "pg_isready -U ucp" --health-interval 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["127.0.0.1:6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 3s --health-retries 20
+    env:
+      UCP_PG_DSN: postgresql://ucp:ci-only@127.0.0.1:5432/ucp
+      UCP_REDIS_URL: redis://127.0.0.1:6379/0
+      UCP_PKCS11_MODULE: /usr/lib/softhsm/libsofthsm2.so
+      UCP_PKCS11_TOKEN: ucp-ci
+      UCP_PKCS11_PIN: "1234"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install -q -r adapters/infrastructure/requirements.txt
+      - name: Software key module and PostgreSQL 17 client tools
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
+          sudo apt-get install -y -qq softhsm2 postgresql-client-17 >/dev/null
+          mkdir -p "$RUNNER_TEMP/tokens"
+          printf 'directories.tokendir = %s\nobjectstore.backend = file\nlog.level = ERROR\n' "$RUNNER_TEMP/tokens" > "$RUNNER_TEMP/softhsm2.conf"
+          echo "SOFTHSM2_CONF=$RUNNER_TEMP/softhsm2.conf" >> "$GITHUB_ENV"
+          SOFTHSM2_CONF="$RUNNER_TEMP/softhsm2.conf" softhsm2-util --init-token --free --label "$UCP_PKCS11_TOKEN" --so-pin 0000 --pin "$UCP_PKCS11_PIN"
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+      - name: Provider contracts
+        run: python conformance/infrastructure/run.py production
+      - name: Tests
+        run: python scripts/run_tests.py --no-skips
+        env: {UCP_PROFILE: production}
+
+  browser:
+    name: Console in Chrome
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install -q "playwright>=1.45"    # drives the Chrome that is already on the runner
+      - run: python scripts/run_tests.py --no-skips test_console_browser
+        env: {UCP_SCREENSHOTS: "${{ runner.temp }}/screens"}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with: {name: console-screens, path: "${{ runner.temp }}/screens", retention-days: 7, if-no-files-found: ignore}
+
+  image:
+    name: Container image and production stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - run: python3 deploy/smoke.py --compose

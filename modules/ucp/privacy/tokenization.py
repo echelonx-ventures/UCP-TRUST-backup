@@ -74,12 +74,12 @@ class TokenizationService:
             return self.key_refs.get(system_call(ctx, "tokenization"), "current")[0]["key_ref"]
         except NotFound:
             pass
-        ref = self.kms.generate(ctx, "ED25519", {"SIGN"}, "SOFTWARE", self.tenant_keys(ctx).get("key_domain", "tokenization"))
+        ref = self.kms.generate(ctx, "ED25519", {"SIGN"}, "SOFTWARE", f"kd-{ctx.sovereign}")
         try:
             self.key_refs.create(system_call(ctx, "tokenization"), "current", {"uid": "current", "key_ref": ref, "state": "ACTIVE"},
                                  "tokenization.key.created", {"key_ref": ref})
         except AlreadyExists:
-            self.kms.set_state(ctx, ref, "DISABLED")       # lost the race; the other writer's key is the one in use
+            self.kms.set_state(ctx, ref, "DEACTIVATED")       # lost the race; the other writer's key is the one in use
             return self.key_refs.get(system_call(ctx, "tokenization"), "current")[0]["key_ref"]
         return ref
 
@@ -87,8 +87,9 @@ class TokenizationService:
         """Retires the current tokenization key. Tokens already issued keep resolving (their vault entry records the
         key that sealed them); new tokens are issued under the new key, so the old key's compromise stops mattering."""
         ctx = call.ctx
+        self._mac_key(ctx)                                  # there may be none yet
         doc, v = self.key_refs.get(call, "current")
-        new = self.kms.generate(ctx, "ED25519", {"SIGN"}, "SOFTWARE", self.tenant_keys(ctx).get("key_domain", "tokenization"))
+        new = self.kms.generate(ctx, "ED25519", {"SIGN"}, "SOFTWARE", f"kd-{ctx.sovereign}")
         self.key_refs.update(call, "current", v, {"uid": "current", "key_ref": new, "previous": doc["key_ref"], "state": "ACTIVE"},
                              "tokenization.key.rotated", {"from": doc["key_ref"], "to": new},
                              evidence={"evidence_class": "SECURITY", "subject_refs": ["current"]})
