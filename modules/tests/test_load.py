@@ -27,7 +27,7 @@ class Load(unittest.TestCase):
         rep = loadtest.run(users=300, reports=250, rate=40, duration=8, http_p99_ms=250, workers=16)
         self.assertTrue(rep["ok"], rep["breaches"])
         self.assertEqual(rep["http"]["error_rate"], 0)
-        self.assertLessEqual(rep["in_process"]["decision"]["p99_ms"], 10.0)
+        self.assertLessEqual(rep["in_process"]["decision"]["p99_ms"], 10.0 * loadtest.SLACK)
         self.assertEqual(set(rep["in_process"]["decision"]["outcomes"]) - {"PERMIT", "DENY", "CHALLENGE", "PERMIT_WITH_OBLIGATIONS"}, set())
 
 

@@ -106,7 +106,7 @@ event queue is taken over at once. Tests: `modules/tests/test_upkeep.py`, and ne
 | # | Pri | Gap | Basis | Size |
 |---|---|---|---|---|
 | O1 | P0 | Nothing is deployed: no domain, cloud environment, image registry, TLS setup or ingress template. | Read | M |
-| O2 | P0 | **Partly fixed.** `.github/workflows/tests.yml` runs all tests for every push, also on PostgreSQL, in Chrome and in the container image. **It has not run on GitHub yet:** GitHub refuses to start jobs because of a billing problem on the account. The same steps pass in Linux containers on this Mac. Still missing: a release pipeline, and blocking a merge when tests fail (GitHub offers that for private repositories only on a paid plan). | Proven | S–M |
+| O2 | P0 | **Partly fixed.** `.github/workflows/tests.yml` runs all tests on GitHub for every push: on Python 3.10 and 3.13, on PostgreSQL, in Chrome and in the container image. Speed limits are five times looser there, because the machines are shared. Still missing: a release pipeline, and a rule on GitHub that blocks a merge when tests fail. | Proven | S–M |
 | O3 | P0 | The production profile needs a hardware security module. Helm's default points at SoftHSM, which its default image does not include. A cloud KMS or HSM must be chosen and tested. | Read | M, EXT |
 | O4 | ~~P1~~ **Fixed** | Databases are upgraded in recorded steps when a new release starts, or by hand (`UCP_AUTO_MIGRATE=off`, then `serve.py --migrate`). The previous release keeps working on the upgraded database. | Proven | M |
 | O5 | ~~P1~~ **Fixed** | Old sign-ins, old versions, events and key-use logs are deleted daily, with periods set on screen. Evidence records stay for ever by design; their details can be deleted after a set time. | Proven | M–L |

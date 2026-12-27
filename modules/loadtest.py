@@ -241,16 +241,21 @@ def http_load(port: int, seeded: dict, rate: float, duration: float, workers: in
             **{k: summary(v) for k, v in lat.items()}}
 
 
+# Shared machines (GitHub's runners) are slower and uneven, so a time budget there says little. The workflow sets 5: a change that
+# makes things many times slower is still caught. Error rates and outcomes are never relaxed.
+SLACK = float(os.environ.get("UCP_LOAD_SLACK", "1"))
+
+
 def gates(inproc: dict, http: dict, http_p99_ms: float) -> list[str]:
     out = []
-    if inproc["decision"]["p99_ms"] > inproc["decision"]["budget_p99_ms"]:
+    if inproc["decision"]["p99_ms"] > inproc["decision"]["budget_p99_ms"] * SLACK:
         out.append(f"in-process decision p99 {inproc['decision']['p99_ms']} ms > {inproc['decision']['budget_p99_ms']} ms")
-    if inproc["graph_reports_to_super_node"]["p99_ms"] > inproc["graph_reports_to_super_node"]["budget_p99_ms"]:
+    if inproc["graph_reports_to_super_node"]["p99_ms"] > inproc["graph_reports_to_super_node"]["budget_p99_ms"] * SLACK:
         out.append(f"graph p99 {inproc['graph_reports_to_super_node']['p99_ms']} ms > 2 ms")
     if http:
         if http["error_rate"] > 0.001:
             out.append(f"error rate {http['error_rate']:.4%} > 0.1%")
-        if http["decision"]["p99_ms"] > http_p99_ms:
+        if http["decision"]["p99_ms"] > http_p99_ms * SLACK:
             out.append(f"HTTP decision p99 {http['decision']['p99_ms']} ms > {http_p99_ms} ms")
         if http["achieved_rps"] < 0.95 * http["target_rps"]:
             out.append(f"achieved {http['achieved_rps']} rps < 95% of {http['target_rps']}")
