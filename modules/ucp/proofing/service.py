@@ -41,6 +41,7 @@ class ProofingService:
     def __init__(self, store, identity, consent, jurisdiction, verifier, screening_lists, clock):
         self.identity, self.consent, self.jurisdiction = identity, consent, jurisdiction
         self.verifier, self.lists, self.clock = verifier, screening_lists, clock
+        self.hosted = None                        # set by the container: checks on a service's own page (proofing/external.py)
         self.credentials = None                   # set by the container: credential-based proofing
         self.cases = Repository(store, "proofing_case", clock)
         self.screenings = Repository(store, "screening_case", clock)
@@ -67,6 +68,38 @@ class ProofingService:
                           evidence={"evidence_class": "PROOFING", "subject_refs": [subject, uid]})
         return doc
 
+    # ---- on the page of an identity service ---------------------------------------------------------------------
+    def start_hosted(self, call: Call, return_url: str) -> dict:
+        """For the signed-in person: opens a case and returns the address of the service's page."""
+        if self.hosted is None or not self.hosted.ready:
+            raise GuardFailed("identity checks are not set up on this server")
+        case = self.start(call, call.actor)
+        got = self.hosted.start(case["uid"], return_url)
+        self.cases.transition(call, case["uid"], CASE_SM, "submit", "proofing.hosted.started", mutate=lambda d: d.update(hosted={k: got[k] for k in ("provider", "session")}),
+                              payload={"proofing_ref": case["uid"]})
+        self.hosted.remember(got["provider"], got["session"], call, case["uid"])
+        return {"case": case["uid"], "url": got["url"]}
+
+    def refresh_hosted(self, call: Call, uid: str) -> dict:
+        """Takes over the outcome from the service, asked directly. Safe to repeat; what a webhook says is only a hint to look."""
+        doc, _ = self.cases.get(call, uid)
+        if not doc.get("hosted") or doc["state"] != "COLLECTING":
+            return {"state": doc["state"], "url": None}
+        r = self.hosted.result(doc["hosted"]["provider"], doc["hosted"]["session"], uid)
+        if r["outcome"] == "PENDING":
+            return {"state": doc["state"], "url": r["url"]}
+        a, ok = r["attributes"], r["outcome"] == "VERIFIED"
+        item = {"type": "HOSTED", "digest": digest(a), "checks": [{"name": "document_and_person", "result": "PASS" if ok else "FAIL"}], "confidence": 0.95 if ok else 0.0,
+                "at": self.clock.now(), "attributes": {**a, "document_number_digest": None}, "service": r["service"]}
+        self.cases.transition(call, uid, CASE_SM, "submit", "proofing.evidence.submitted", mutate=lambda d: d.update(evidence=[item]), payload={"proofing_ref": uid, "type": "HOSTED"})
+        self.cases.transition(call, uid, CASE_SM, "validate", "proofing.evidence.validating", payload={"proofing_ref": uid})
+        if not ok or not (a["given_names"] or a["surname"]):
+            done = self.cases.transition(call, uid, CASE_SM, "fail", "proofing.evidence.failed", mutate=lambda d: d.update(failure=["HOSTED_CHECK"]), payload={"proofing_ref": uid})
+        else:
+            self.cases.transition(call, uid, CASE_SM, "verify", "proofing.evidence.validated", payload={"proofing_ref": uid})
+            done = self._determine(call, uid, item["confidence"], reviewer=None)
+        return {"state": done["state"], "url": None}
+
     def submit(self, call: Call, uid: str, evidence_type: str, payload: dict) -> dict:
         doc, _ = self.cases.get(call, uid)
         if call.actor not in (doc["principal"], doc["assisted_by"]):
@@ -75,6 +108,8 @@ class ProofingService:
             raise IllegalTransition(f"proofing case is {doc['state']}")
         if evidence_type == "CREDENTIAL":
             return self._from_credential(call, uid, doc, payload)
+        if self.verifier is None:                 # scores typed in by the person themselves prove nothing
+            raise GuardFailed("identity checks are not set up on this server")
         if evidence_type not in REQUIRED[doc["target_ial"]]:
             raise InvalidRequest(f"evidence type must be one of {REQUIRED[doc['target_ial']]} or CREDENTIAL")
         if evidence_type == "DOCUMENT":
@@ -144,11 +179,11 @@ class ProofingService:
     def _determine(self, call: Call, uid: str, confidence: float, reviewer: str | None) -> dict:
         doc, _ = self.cases.get(call, uid)
         valid_until = self.clock.now() + self.jurisdiction.profile(doc["jurisdiction"])["proofing_validity_days"] * DAY
-        attrs = next(e["attributes"] for e in doc["evidence"] if e["type"] in ("DOCUMENT", "CREDENTIAL"))
+        attrs = next(e["attributes"] for e in doc["evidence"] if e["type"] in ("DOCUMENT", "CREDENTIAL", "HOSTED"))
+        known = {k: attrs[k] for k in ("birth_date", "nationality") if attrs[k]}
         self.identity.set_attributes(system_call(call.ctx, "proofing"), doc["principal"],
                                      {"identity_assurance": doc["target_ial"], "identity_assurance_until": valid_until,
-                                      "legal_name": f"{attrs['given_names']} {attrs['surname']}".strip(), "birth_date": attrs["birth_date"],
-                                      "nationality": attrs["nationality"]}, "PROOFING_" + doc["target_ial"])
+                                      "legal_name": f"{attrs['given_names']} {attrs['surname']}".strip(), **known}, "PROOFING_" + doc["target_ial"])
         return self.cases.transition(call, uid, CASE_SM, "determine", "proofing.assurance.determined",
                                      mutate=lambda d: d.update(confidence=confidence, reviewer=reviewer, ial_achieved=d["target_ial"],
                                                                valid_until=valid_until),

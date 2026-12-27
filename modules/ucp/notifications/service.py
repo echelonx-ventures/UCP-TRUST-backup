@@ -18,6 +18,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 
 from ucp_contracts import ContractError
@@ -28,6 +29,7 @@ from ..core.store import Call, Repository, StateMachine
 from ..core.util import MINUTE, digest, new_uid
 from ..localization.service import canonical_locale, negotiate
 
+log = logging.getLogger("ucp.notifications")
 CATEGORIES = ("SECURITY", "LEGAL", "TRANSACTIONAL", "MARKETING")
 MANDATORY = ("SECURITY", "LEGAL")
 CHANNELS = ("EMAIL", "SMS", "PUSH")
@@ -50,6 +52,64 @@ TEMPLATES = {
     "verify_endpoint": {"category": "SECURITY", "secret": ("code",), "variants": {
         "en": ("Confirm this address", "Your code to confirm this address is {code}."),
         "de": ("Adresse bestätigen", "Ihr Code zur Bestätigung dieser Adresse lautet {code}.")}},
+    "add_second_factor": {"category": "SECURITY", "secret": ("code",), "variants": {
+        "en": ("Code to add a sign-in method", "Your code to add a sign-in method is {code}. It expires in 10 minutes. If you did not ask for it, "
+               "someone may know your password: do not share this code, and contact support."),
+        "de": ("Code zum Hinzufügen einer Anmeldemethode", "Ihr Code zum Hinzufügen einer Anmeldemethode lautet {code}. Er läuft in 10 Minuten ab. "
+               "Wenn Sie ihn nicht angefordert haben, kennt möglicherweise jemand Ihr Passwort: Geben Sie den Code nicht weiter und wenden Sie sich an den Support.")}},
+    "signup_confirm": {"category": "SECURITY", "secret": ("link",), "variants": {
+        "en": ("Confirm your email address", "Someone, hopefully you, asked to create an organization account with this address.\n\nOpen this link within 24 hours to "
+               "confirm and continue:\n\n{link}\n\nIf it was not you, ignore this message; nothing is created without the link.")}},
+    "external_connected": {"category": "SECURITY", "secret": (), "variants": {
+        "en": ("You can now sign in with {service}", "Your account was connected to {service}: you can sign in with it from now on. If this was not you, remove the connection on your "
+               "Account page and contact support."),
+        "de": ("Sie können sich jetzt mit {service} anmelden", "Ihr Konto wurde mit {service} verbunden; Sie können sich ab sofort damit anmelden. Wenn Sie das nicht waren, entfernen "
+               "Sie die Verbindung auf der Kontoseite und wenden Sie sich an den Support.")}},
+    "tenant_ready": {"category": "SECURITY", "secret": ("link",), "variants": {
+        "en": ("{company} is ready", "Your organization {company} is ready.\n\nSet up your sign-in here, within 7 days:\n\n{link}\n\nAfterwards, sign in here:\n\n"
+               "{sign_in}\n\nYour organization ID is {tenant}. Keep this message: you and your colleagues need the ID to sign in.")}},
+    "admin_invite": {"category": "SECURITY", "secret": ("link",), "variants": {
+        "en": ("You are an administrator of {company}", "{inviter} created the organization {company} and named you as its second administrator.\n\nSet up your "
+               "sign-in here, within 7 days:\n\n{link}\n\nAfterwards, sign in here:\n\n{sign_in}\n\nThe organization ID is {tenant}. If you do not know "
+               "{inviter}, ignore this message.")}},
+    "person_invite": {"category": "SECURITY", "secret": ("link",), "variants": {
+        "en": ("Your account at {company}", "{inviter} invited you to {company}.\n\nSet up your sign-in here, within 7 days:\n\n{link}\n\nAfterwards, sign in "
+               "here:\n\n{sign_in}\n\nThe organization ID is {tenant}. If you did not expect this, ignore this message.")}},
+    "trial_ending": {"category": "SECURITY", "secret": (), "variants": {
+        "en": ("The trial of {company} ends on {date}", "The free trial of {company} ends on {date}. Choose a plan under Billing to keep everything working:\n\n{link}")}},
+    "billing_problem": {"category": "SECURITY", "secret": (), "variants": {
+        "en": ("A payment for {company} did not go through", "The last payment for {company} did not go through. Please check the payment method under Billing:\n\n{link}")}},
+    "password_reset": {"category": "SECURITY", "secret": ("link",), "variants": {
+        "en": ("Reset your password", "Open this link within 30 minutes to choose a new password:\n\n{link}\n\nIf you did not ask for it, ignore this "
+               "message; your password stays as it is."),
+        "de": ("Passwort zurücksetzen", "Öffnen Sie diesen Link innerhalb von 30 Minuten, um ein neues Passwort zu wählen:\n\n{link}\n\nWenn Sie das nicht "
+               "angefordert haben, ignorieren Sie diese Nachricht; Ihr Passwort bleibt unverändert.")}},
+    "email_change_code": {"category": "SECURITY", "secret": ("code",), "variants": {
+        "en": ("Confirm your new email address", "Your code is {code}. It expires in 10 minutes. If you did not ask to use this address, ignore this message."),
+        "de": ("Bestätigen Sie Ihre neue E-Mail-Adresse", "Ihr Code lautet {code}. Er läuft in 10 Minuten ab. Wenn Sie diese Adresse nicht verwenden wollten, "
+               "ignorieren Sie diese Nachricht.")}},
+    "email_changed": {"category": "SECURITY", "secret": (), "variants": {
+        "en": ("Your email address was changed", "Your account now uses another email address. Messages will no longer come here. If it was not you, contact support at once."),
+        "de": ("Ihre E-Mail-Adresse wurde geändert", "Ihr Konto verwendet jetzt eine andere E-Mail-Adresse. Hier kommen keine Nachrichten mehr an. Wenn Sie das nicht "
+               "waren, wenden Sie sich umgehend an den Support.")}},
+    "find_organization": {"category": "SECURITY", "secret": ("organizations",), "variants": {
+        "en": ("Where to sign in", "Your address has an account here:\n\n{organizations}\n\nIf you did not ask for this, ignore this message.")}},
+    "operator_invite": {"category": "SECURITY", "secret": ("link",), "variants": {
+        "en": ("Your operator account", "Hello {name},\n\nyou can now help run this platform. Set up your sign-in within 24 hours; you need an authenticator app:\n\n"
+               "{link}\n\nIf you did not expect this, ignore this message.")}},
+    "password_changed": {"category": "SECURITY", "secret": (), "variants": {
+        "en": ("Your password was changed", "The password of your account was just changed and you were signed out everywhere. If it was not you, "
+               "contact support at once."),
+        "de": ("Ihr Passwort wurde geändert", "Das Passwort Ihres Kontos wurde soeben geändert und Sie wurden überall abgemeldet. Wenn Sie das nicht waren, "
+               "wenden Sie sich umgehend an den Support.")}},
+    "sign_in_reset": {"category": "SECURITY", "secret": ("code", "link"), "variants": {
+        "en": ("Set up your sign-in again", "An administrator reset how you sign in. Your old password, authenticators and sessions no longer work.\n\n"
+               "Open this link within 24 hours to set up your sign-in again:\n\n{link}\n\nOr enter this enrollment code yourself: {code}\n\nDo not share "
+               "it. If you did not expect this, contact your administrator."),
+        "de": ("Richten Sie Ihre Anmeldung neu ein", "Ein Administrator hat Ihre Anmeldung zurückgesetzt. Ihr altes Passwort, Ihre Authentifikatoren und "
+               "Sitzungen funktionieren nicht mehr.\n\nÖffnen Sie diesen Link innerhalb von 24 Stunden, um Ihre Anmeldung neu einzurichten:\n\n{link}\n\nOder "
+               "geben Sie diesen Registrierungscode selbst ein: {code}\n\nGeben Sie ihn nicht weiter. Wenn Sie das nicht erwartet haben, wenden Sie sich an Ihren "
+               "Administrator.")}},
     "account_exists": {"category": "SECURITY", "secret": (), "variants": {
         "en": ("Sign-in help", "Someone tried to register with this address, which already has an account. If it was you, sign in or reset your password."),
         "de": ("Hilfe bei der Anmeldung", "Jemand hat versucht, sich mit dieser Adresse zu registrieren, für die bereits ein Konto besteht. Falls Sie das waren, melden Sie sich an oder setzen Sie Ihr Passwort zurück.")}},
@@ -98,6 +158,8 @@ class NotificationService:
     def __init__(self, store, channel, clock, kms=None, tenant_keys=None, identity=None):
         self.channel, self.clock, self.kms, self.tenant_keys, self.identity = channel, clock, kms, tenant_keys, identity
         self.store = store
+        self.overrides = lambda: {}              # fn() -> {message: {language: [subject, body]}} the operator wrote
+        self.delivery_observers: list = []       # fn(channel, template, "SENT"|"RETRY"|"FAILED"): metrics
         self.templates = Repository(store, "notification_template", clock)
         self.requests = Repository(store, "notification", clock)
         self.deliveries = Repository(store, "delivery", clock)
@@ -128,7 +190,8 @@ class NotificationService:
 
     def _template(self, call: Call, key: str) -> dict:
         if key in TEMPLATES:
-            return TEMPLATES[key]
+            mine = (self.overrides() or {}).get(key)
+            return {**TEMPLATES[key], "variants": {**TEMPLATES[key]["variants"], **{k: tuple(v) for k, v in mine.items()}}} if mine else TEMPLATES[key]
         return self.templates.get(call, key)[0]
 
     def render(self, call: Call, key: str, params: dict, locales) -> tuple[str, str, str]:
@@ -362,7 +425,12 @@ class NotificationService:
         except ContractError as e:
             transient = getattr(e, "code", "") == "UNAVAILABLE"
             attempts = d["attempts"] + 1
-            if transient and attempts < MAX_ATTEMPTS:
+            again = transient and attempts < MAX_ATTEMPTS
+            self._observed(d, "RETRY" if again else "FAILED")
+            # The reason is the relay's or the configuration's; an address is never logged.
+            log.warning("message %s (%s) not sent, attempt %d, %s: %s", uid.rsplit(":", 1)[-1], d["template"], attempts,
+                        "will retry" if again else "giving up", e)
+            if again:
                 return self.deliveries.transition(call, uid, DELIVERY_SM, "retry", "notification.retry_scheduled",
                                                   mutate=lambda x: x.update(attempts=attempts, last_error=e.code,
                                                                             next_attempt_at=self.clock.now() + BACKOFF[attempts - 1]),
@@ -372,10 +440,27 @@ class NotificationService:
                                               mutate=lambda x: x.update(attempts=attempts, last_error=e.code), payload={"delivery_ref": uid,
                                                                                                                          "error": e.code})
         self._drop_payload(call, uid)
+        self._observed(d, "SENT")
         return self.deliveries.transition(call, uid, DELIVERY_SM, "send", "notification.sent",
                                           mutate=lambda x: x.update(attempts=x["attempts"] + 1, provider_id=mid, sent_at=self.clock.now()),
                                           payload={"delivery_ref": uid, "template": d["template"], "channel": d["channel"],
                                                    "recipient_ref": d["recipient"]})
+
+    def handed_over(self, call: Call, request: str) -> bool:
+        """True if every delivery of a request reached the message channel. Otherwise what is still queued is cancelled: for
+        messages that must not arrive later, because the caller is about to undo what they announce."""
+        ok = True
+        for uid in self.request(call, request)["deliveries"]:
+            state = self.delivery(call, uid)["state"]
+            ok = ok and state in ("SENT", "DELIVERED")
+            if state == "QUEUED":
+                self._drop_payload(call, uid)
+                self.deliveries.transition(call, uid, DELIVERY_SM, "suppress", "notification.suppressed", payload={"delivery_ref": uid, "reason": "CANCELLED"})
+        return ok
+
+    def _observed(self, d: dict, result: str) -> None:
+        for fn in self.delivery_observers:
+            fn(d["channel"], d["template"] if d["template"] in TEMPLATES else "tenant", result)      # bounded label values
 
     def dispatch_due(self, call: Call) -> int:
         """Sends deliveries whose quiet hours or back-off have passed (run by a scheduler)."""

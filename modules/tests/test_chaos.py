@@ -89,6 +89,7 @@ class Chaos(Harness, unittest.TestCase):
                                  ("ledger", "head"), ("kms", "verify"), ("kms", "get_public"), ("graph", "check")):
             c.authority._verified.clear()                         # make the signature check reach the key manager
             c.policy._current.clear()
+            c.decision_cache.invalidate_all()                     # a replayed decision would not touch the provider
             with fault(getattr(c, provider), method) as hits:
                 s, out = self.decision(tok)
             if hits["n"]:

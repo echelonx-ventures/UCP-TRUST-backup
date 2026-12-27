@@ -15,6 +15,7 @@ origin: https://id.example.com
 # Every secret comes from an existing Secret; nothing secret is set in values. Keys read:
 #   UCP_PLATFORM_KEY, UCP_METRICS_TOKEN, UCP_BACKUP_KEY, and per profile
 #   sqlite: UCP_MASTER_KEY; production: UCP_PG_DSN, UCP_REDIS_URL, UCP_PKCS11_PIN
+#   email: UCP_SMTP_USERNAME, UCP_SMTP_PASSWORD (when the mail service needs them)
 existingSecret: ""
 
 production:
@@ -27,6 +28,18 @@ sqlite:
   storage: 10Gi
   storageClass: ""
   jobsIntervalSeconds: 300
+
+# Optional: email is normally set in the operator console (/ui/#operator), which wins over these.
+smtp:
+  host: ""                # e.g. the SMTP host of your email service
+  port: 587
+  security: starttls      # starttls, or tls (port 465)
+  from: ""                # e.g. Acme <no-reply@acme.example>, on a domain verified with the email service
+
+# Companies creating their own organization at /ui/#signup. Needs smtp and the https address of your terms.
+signup:
+  enabled: false
+  termsUrl: ""
 
 otel:
   endpoint: ""            # e.g. http://otel-collector.observability:4318
@@ -65,6 +78,9 @@ networkPolicy:
   # Destinations the pods may reach besides DNS (databases, Redis, HSM, collector, SCIM/SMTP targets).
   egressCIDRs: [10.0.0.0/8]
   egressPorts: [5432, 6379, 4318, 443, 587, 1792]
+  # Services on the internet set in the operator console: payment providers and mail. Narrow the ranges if they publish theirs.
+  publicCIDRs: [0.0.0.0/0]
+  publicPorts: [443, 465, 587]
 
 podDisruptionBudget:
   minAvailable: 1

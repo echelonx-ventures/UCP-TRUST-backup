@@ -10,11 +10,12 @@ Hardware-attested keys (AAL3) need an attestation verifier adapter and are out o
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
 
 from ucp_kernel.crypto import ed25519
 
-from ..core.errors import ConflictVersion, GuardFailed, IllegalTransition, InvalidRequest, NotFound, StepUpRequired, Unauthenticated
+from ..core.errors import AlreadyExists, ConflictVersion, GuardFailed, IllegalTransition, InvalidRequest, NotFound, StepUpRequired, Unauthenticated
 from ..core.store import Call, Repository, StateMachine, system_call
 from ..core.util import MINUTE, HOUR, SECOND, canonical_json, new_uid
 from . import factors
@@ -28,6 +29,7 @@ SESSION_SM = StateMachine("Session", {
     ("ACTIVE", "revoke"): "REVOKED", ("ACTIVE", "expire"): "EXPIRED",
 })
 AAL_RANK = {"AAL1": 1, "AAL2": 2, "AAL3": 3}
+FACTOR_CODE_TTL, FACTOR_CODE_ATTEMPTS, FACTOR_CODES_PER_HOUR = 10 * MINUTE, 5, 5
 LOCKOUT_THRESHOLD, LOCKOUT_WINDOW, LOCKOUT_DURATION = 5, 15 * MINUTE, 15 * MINUTE
 
 
@@ -52,18 +54,30 @@ class AuthenticationService:
         self.txns = Repository(store, "authn_txn", clock)
         self.profiles = Repository(store, "authn_profile", clock)
         self.clients = Repository(store, "client", clock)
+        self.factor_codes = Repository(store, "factor_code", clock)
+        self.notifications = None                 # set by the container: sends the code that lets a customer add a second factor
         self.failure_observers: list = []         # fraud detection subscribes: fn(ctx, ip, username)
         self.session_observers: list = []         # fn(call, principal, aal): e.g. a sign-in answers a life-event claim
 
     # ---- enrollment ------------------------------------------------------------------------
-    def issue_enrollment(self, call: Call, principal: str, ttl_ns: int = 24 * HOUR) -> str:
+    def issue_enrollment(self, call: Call, principal: str, ttl_ns: int = 24 * HOUR, except_methods: tuple = ()) -> str:
         p = self.identity.get(call, principal)
         if p["state"] not in ("ACTIVE", "PENDING"):
             raise GuardFailed("principal is not active")
         code = secrets.token_urlsafe(24)
-        self.enrollments.create(call, _h(code), {"principal": principal, "expires_at": self.clock.now() + ttl_ns, "used": [],
+        self.enrollments.create(call, _h(code), {"principal": principal, "expires_at": self.clock.now() + ttl_ns, "used": list(except_methods),
                                                  "state": "ACTIVE"}, "authn.enrollment.issued", {"principal_ref": principal})
         return code
+
+    token_digest = staticmethod(_h)
+
+    def open_enrollments(self, call: Call, principal: str) -> set[str]:
+        return {k for k in self.enrollments.find(call, "principal", principal) if self.enrollments.get(call, k)[0]["state"] == "ACTIVE"}
+
+    def void_enrollments(self, call: Call, keys: set[str]) -> None:
+        for k in keys:
+            doc, v = self.enrollments.get(call, k)
+            self.enrollments.update(call, k, v, {**doc, "state": "VOID"}, "authn.enrollment.voided", {"principal_ref": doc["principal"]})
 
     def _enrollment_principal(self, call: Call, code: str, method: str) -> str:
         try:
@@ -86,12 +100,74 @@ class AuthenticationService:
             return s["principal"]
         raise Unauthenticated("an enrollment code or an AAL2 session is required")
 
-    def _add(self, call: Call, principal: str, method: str, tier: str, material: dict) -> str:
+    # ---- a customer's first second factor ----------------------------------------------------
+    # Adding an authenticator needs a two-factor session, which a self-registered customer (password only) can never have.
+    # They prove control of their verified email address instead, on top of the password session: a stolen password alone
+    # must not be enough to enroll a second factor. Workforce accounts keep using an administrator's enrollment code.
+    def working_second_factors(self, call: Call, principal: str) -> set[str]:
+        """An authenticator app that never produced a code was not finished setting up, so it does not count."""
+        return {a["method"] for a in self._active(call, principal)
+                if a["method"] in ("DEVICE_KEY", "PASSKEY") or (a["method"] == "TOTP" and a["material"]["last_step"] is not None)}
+
+    def _first_factor_subject(self, call: Call, token: str) -> tuple[str, str]:
+        s = self.validate(call, token)
+        p = self.identity.get(call, s["principal"])
+        if not p["principal_type"].startswith("PRN.HUM.CUS."):
+            raise GuardFailed("ask your administrator for an enrollment code")
+        if self.working_second_factors(call, p["uid"]):
+            raise StepUpRequired("confirm with the second factor you already have", required_aal="AAL2")
+        email = next((i["value"] for i in p["identifiers"] if i["namespace"] == "EMAIL" and i["verification"]["status"] == "VERIFIED"), None)
+        if email is None:
+            raise GuardFailed("the account has no verified email address")
+        return p["uid"], email
+
+    def send_factor_code(self, call: Call, token: str) -> dict:
+        principal, email = self._first_factor_subject(call, token)
+        now = self.clock.now()
+        try:
+            doc, v = self.factor_codes.get(call, principal)
+        except NotFound:
+            doc, v = {"uid": principal, "sent": []}, 0
+        sent = [t for t in doc["sent"] if t > now - HOUR]
+        if len(sent) >= FACTOR_CODES_PER_HOUR:               # also bounds guessing: attempts per code × codes per hour
+            raise GuardFailed("too many codes were requested; try again in an hour")
+        code, salt = f"{secrets.randbelow(1_000_000):06d}", secrets.token_hex(8)
+        doc.update(sent=sent + [now], salt=salt, code_hash=_h(f"{salt}|{code}"), attempts=0, expires_at=now + FACTOR_CODE_TTL, state="SENT")
+        if v:
+            self.factor_codes.update(call, principal, v, doc, "authn.factor_code.sent", {"principal_ref": principal})
+        else:
+            self.factor_codes.create(call, principal, doc, "authn.factor_code.sent", {"principal_ref": principal})
+        self.notifications.send(call, "add_second_factor", email, {"code": code},
+                                self.identity.attr(self.identity.get(call, principal), "locale") or "en", recipient=principal)
+        return {"sent": True, "expires_at": doc["expires_at"]}
+
+    def confirm_factor_code(self, call: Call, token: str, code: str) -> dict:
+        """Exchanges the emailed code for a short-lived enrollment code that adds second factors but never a password."""
+        principal, _ = self._first_factor_subject(call, token)
+        try:
+            doc, v = self.factor_codes.get(call, principal)
+        except NotFound:
+            raise GuardFailed("ask for a code first") from None
+        if doc["state"] != "SENT" or doc["attempts"] >= FACTOR_CODE_ATTEMPTS or self.clock.now() > doc["expires_at"]:
+            raise GuardFailed("the code has expired or too many attempts were made; ask for a new one")
+        ok = hmac.compare_digest(_h(f"{doc['salt']}|{code}"), doc["code_hash"])
+        doc["attempts"] += 1
+        if ok:
+            doc["state"] = "USED"
+        # saved before answering, against the version read: guesses sent at the same time cannot share one attempt
+        self.factor_codes.update(call, principal, v, doc, "authn.factor_code.used" if ok else "authn.factor_code.failed", {"principal_ref": principal})
+        if not ok:
+            raise InvalidRequest("that code is not correct")
+        for a in self._active(call, principal, "TOTP"):       # left over from an attempt that was never finished
+            self.authenticators.transition(call, a["uid"], AUTHENTICATOR_SM, "revoke", "authn.authenticator.revoked", payload={"reason": "NOT_CONFIRMED"})
+        return {"enrollment_code": self.issue_enrollment(call, principal, FACTOR_CODE_TTL, except_methods=("PASSWORD",))}
+
+    def _add(self, call: Call, principal: str, method: str, tier: str, material: dict, **more) -> str:
         if self.identity.get(call, principal)["state"] != "ACTIVE":
             raise GuardFailed("principal is not active")
         uid = new_uid("authenticator", call.ctx.sovereign, call.ctx.tenant, self.clock.now())
         self.authenticators.create(call, uid, {"uid": uid, "principal": principal, "method": method, "tier": tier, "state": "ACTIVE",
-                                               "material": material, "created_at": self.clock.now(), "last_used_at": None},
+                                               "material": material, "created_at": self.clock.now(), "last_used_at": None, **more},
                                    "authn.authenticator.enrolled", {"authenticator_ref": uid, "principal_ref": principal,
                                                                     "method": method, "tier": tier})
         return uid
@@ -101,12 +177,33 @@ class AuthenticationService:
         plaintext is never held while the email address is being verified)."""
         return self._add(call, principal, "PASSWORD", "STANDARD", {"verifier": verifier})
 
+    def _login_email(self, call: Call, principal: str) -> str | None:
+        return next((i["value"] for i in self.identity.get(call, principal)["identifiers"] if i["namespace"] == "EMAIL"), None)
+
     def enroll_password(self, call: Call, password: str, enrollment_code: str | None = None, session_token: str | None = None) -> str:
+        problems = factors.password_problems(password)              # before the code counts as used
+        if not problems and enrollment_code:
+            try:
+                email = self._login_email(call, self.enrollments.get(call, _h(enrollment_code))[0]["principal"])
+                problems = factors.password_problems(password, email)
+            except NotFound:
+                pass                                                 # refused below
+        if problems:
+            raise InvalidRequest("password " + "; ".join(problems))
         principal = self._authorize_enrollment(call, "PASSWORD", enrollment_code, session_token)
-        email = next((i["value"] for i in self.identity.get(call, principal)["identifiers"] if i["namespace"] == "EMAIL"), None)
+        email = self._login_email(call, principal)
         problems = factors.password_problems(password, email)
         if problems:
             raise InvalidRequest("password " + "; ".join(problems))
+        had = bool(self._active(call, principal, "PASSWORD"))
+        uid = self.replace_password(call, principal, password)
+        if had:                                      # whoever knew the old one is signed out; the session making the change stays
+            keep = self.validate(call, session_token)["uid"] if session_token and not enrollment_code else None
+            self.revoke_all_sessions(system_call(call.ctx, "authentication"), principal, "PASSWORD_CHANGED", keep)
+        return uid
+
+    def replace_password(self, call: Call, principal: str, password: str) -> str:
+        """The caller has checked the password's quality and the right to change it."""
         for a in self._active(call, principal, "PASSWORD"):
             self.authenticators.transition(call, a["uid"], AUTHENTICATOR_SM, "revoke", "authn.authenticator.revoked",
                                            payload={"reason": "REPLACED"})
@@ -139,7 +236,7 @@ class AuthenticationService:
         return out
 
     def list_authenticators(self, call: Call, principal: str) -> list[dict]:
-        return [{k: v for k, v in d.items() if k != "material"} for d in self._active(call, principal)]
+        return [{k: v for k, v in d.items() if k not in ("material", "external_key")} for d in self._active(call, principal)]
 
     def revoke_all_authenticators(self, call: Call, principal: str, reason: str) -> int:
         n = 0
@@ -170,8 +267,11 @@ class AuthenticationService:
         try:
             return self.profiles.get(call, principal)
         except NotFound:
-            self.profiles.create(call, principal, {"failures": [], "logins": [], "devices": {}, "last_login_at": None},
-                                 "authn.profile.created", {"principal_ref": principal})
+            try:
+                self.profiles.create(call, principal, {"failures": [], "logins": [], "devices": {}, "last_login_at": None},
+                                     "authn.profile.created", {"principal_ref": principal})
+            except AlreadyExists:                    # two first attempts at once
+                pass
             return self.profiles.get(call, principal)
 
     def _record_failure(self, call: Call, p: dict, method: str):
@@ -384,10 +484,10 @@ class AuthenticationService:
         except IllegalTransition:
             pass   # already revoked or expired
 
-    def revoke_all_sessions(self, call: Call, principal: str, reason: str) -> int:
+    def revoke_all_sessions(self, call: Call, principal: str, reason: str, keep: str | None = None) -> int:
         n = 0
         for sid in self.sessions.find(call, "principal", principal):
-            if self.sessions.get(call, sid)[0]["state"] == "ACTIVE":
+            if sid != keep and self.sessions.get(call, sid)[0]["state"] == "ACTIVE":
                 self.revoke_session(call, sid, reason)
                 n += 1
         return n

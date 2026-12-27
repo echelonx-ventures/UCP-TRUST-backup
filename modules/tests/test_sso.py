@@ -15,7 +15,7 @@ import ucp  # noqa: E402,F401
 from ucp.api.http import Api  # noqa: E402
 from ucp.app.container import Container  # noqa: E402
 from ucp.core.util import ManualClock  # noqa: E402
-from ucp_kernel.crypto import ed25519  # noqa: E402
+from ucp_kernel.crypto import rsa  # noqa: E402
 
 from tests.harness import ORIGIN, Client, Harness  # noqa: E402
 
@@ -29,12 +29,13 @@ def b64d(s):
 
 
 def rp_verify(token, jwks, typ="JWT"):
-    """Independent relying-party check: EdDSA only, kid must be in the JWKS, signature over header.payload."""
+    """Independent relying-party check: RS256 (what every library supports), kid must be in the JWKS, signature over header.payload."""
     h, p, s = token.split(".")
     header = json.loads(b64d(h))
-    assert header["alg"] == "EdDSA" and header["typ"] == typ, header
+    assert header["alg"] == "RS256" and header["typ"] == typ, header
     key = next(k for k in jwks["keys"] if k["kid"] == header["kid"])
-    assert ed25519.verify(b64d(key["x"]), f"{h}.{p}".encode(), b64d(s)), "signature invalid"
+    num = lambda x: int.from_bytes(b64d(x), "big")  # noqa: E731
+    assert key["kty"] == "RSA" and rsa.verify(num(key["n"]), num(key["e"]), f"{h}.{p}".encode(), b64d(s)), "signature invalid"
     return json.loads(b64d(p))
 
 

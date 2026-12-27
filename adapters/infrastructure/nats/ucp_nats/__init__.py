@@ -242,6 +242,27 @@ class NatsEventStream(EventStream):
         when the streams have replicas (each publish was acknowledged by a quorum)."""
         return None
 
+    def trim(self, ctx, stream, keep):
+        sk = self._skey(ctx, stream)
+
+        async def go():
+            n = 0
+            for p in range((await self._meta_of(sk))["partitions"]):
+                name = self._js_name(sk, p)
+                st = (await self._js.stream_info(name)).state
+                upto = min(st.last_seq - max(1, keep), st.first_seq + 999)          # at most 1000 a call and partition
+                for seq in range(max(1, st.first_seq), upto + 1):
+                    try:
+                        env = json.loads((await self._js.get_msg(name, seq)).data)
+                        await self._ids.purge(f"{sk}.{_h(env['e'], 40)}")
+                    except NotFoundError:
+                        continue
+                    n += 1
+                if upto >= st.first_seq:
+                    await self._js.purge_stream(name, seq=upto + 1)
+            return n
+        return self._run(go())
+
     def close(self):
         try:
             self._run(self._nc.drain())

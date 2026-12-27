@@ -66,7 +66,8 @@ class MemoryEventStream(EventStream):
             out = []
             for p, log in enumerate(st["primary"]):
                 while g["delivered"][p] < len(log) and len(out) < max_records:
-                    out.append(copy.copy(log[g["delivered"][p]]))
+                    if log[g["delivered"][p]] is not None:            # trimmed
+                        out.append(copy.copy(log[g["delivered"][p]]))
                     g["delivered"][p] += 1
             return out
 
@@ -83,6 +84,18 @@ class MemoryEventStream(EventStream):
             st = self._get(ctx, stream)
             g = self._group(st, group)
             g["delivered"] = list(g["committed"])
+
+    def trim(self, ctx, stream, keep):
+        n = 0
+        with self._lock:
+            st = self._get(ctx, stream)
+            for p, log in enumerate(st["primary"]):
+                for i in range(max(0, len(log) - max(1, keep))):       # offsets are list positions, so the place stays
+                    if log[i] is not None:
+                        st["ids"].pop(log[i].event_id, None)
+                        log[i] = st["replica"][p][i] = None
+                        n += 1
+        return n
 
     def failover(self, ctx, stream):
         with self._lock:

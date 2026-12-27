@@ -39,63 +39,44 @@ STATES = ("ACTIVE", "SUSPENDED", "DEACTIVATED", "COMPROMISED", "DESTROYED")
 
 
 class _Catalog:
-    """Key metadata and audit records in SQLite (path) or PostgreSQL (postgresql:// URL)."""
+    """Key metadata and audit records in SQLite (path) or PostgreSQL (postgresql:// URL, versioned like the other stores)."""
 
-    DDL = ["CREATE TABLE IF NOT EXISTS kms_keys(ref TEXT PRIMARY KEY, tenant TEXT, sov TEXT, alg TEXT, purpose TEXT, state TEXT, "
+    DDL = ("CREATE TABLE IF NOT EXISTS kms_keys(ref TEXT PRIMARY KEY, tenant TEXT, sov TEXT, alg TEXT, purpose TEXT, state TEXT, "
            "exportable INTEGER, domain TEXT, protection TEXT, public BYTEA)",
-           "CREATE TABLE IF NOT EXISTS kms_audit(seq {serial} PRIMARY KEY, tenant TEXT, op TEXT, key_ref TEXT, ok INTEGER)"]
+           "CREATE TABLE IF NOT EXISTS kms_audit(seq BIGSERIAL PRIMARY KEY, tenant TEXT, op TEXT, key_ref TEXT, ok INTEGER)")
+    ADD_TIME = "ALTER TABLE kms_audit ADD COLUMN {0} at_ns BIGINT"
 
-    def __init__(self, url: str, schema: str = "ucp_kms"):
+    def __init__(self, url: str, schema: str = "ucp_kms", share=None):
         self.pg = url.startswith(("postgresql://", "postgres://"))
-        if self.pg and not schema.replace("_", "").isalnum():
-            raise Invalid("catalog schema must be an SQL identifier")
-        self._local = threading.local()
         self.url, self.schema = url, schema
         if self.pg:
-            import psycopg
-            with psycopg.connect(url, autocommit=True) as c:
-                c.execute("SELECT pg_advisory_lock(hashtext('ucp-ddl'))")  # several workers starting at once
-                try:
-                    c.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
-                    for stmt in self.DDL:
-                        c.execute(f"SET search_path TO {schema}")
-                        c.execute(stmt.format(serial="BIGSERIAL"))
-                finally:
-                    c.execute("SELECT pg_advisory_unlock(hashtext('ucp-ddl'))")
+            from ucp_kernel.migrations import Step
+            from ucp_postgres.providers import _Pg
+            self.db = _Pg(url, schema, "keys", [Step(self.DDL), Step((self.ADD_TIME.format("IF NOT EXISTS"),))], share)
+            return
+        self._local = threading.local()
         for stmt in self.DDL:
-            ddl = stmt.format(serial="BIGSERIAL" if self.pg else "INTEGER")
-            self.q(ddl if self.pg else ddl.replace("BYTEA", "BLOB"))
+            self.q(stmt.replace("BYTEA", "BLOB").replace("BIGSERIAL", "INTEGER"))
+        if "at_ns" not in [r[1] for r in self.q("PRAGMA table_info(kms_audit)").fetchall()]:
+            self.q(self.ADD_TIME.format(""))
 
     @property
     def conn(self):
+        if self.pg:
+            return self.db.conn
         c = getattr(self._local, "c", None)
-        if c is not None and self.pg:                 # validate on borrow after idle (see ucp_postgres._Pg.conn)
-            import psycopg
-            now = time.monotonic()
-            if c.closed or c.broken:
-                c = None
-            elif now - getattr(self._local, "used", now) > 5.0:
-                try:
-                    c.execute("SELECT 1")
-                except psycopg.Error:
-                    c = None
-            self._local.used = now
         if c is None:
-            if self.pg:
-                import psycopg
-                c = psycopg.connect(self.url, autocommit=True, options=f"-c search_path={self.schema}")
-            else:
-                c = sqlite3.connect(self.url, check_same_thread=False, isolation_level=None)
-                c.execute("PRAGMA journal_mode=WAL")
-            self._local.c = c
+            c = self._local.c = sqlite3.connect(self.url, check_same_thread=False, isolation_level=None)
+            c.execute("PRAGMA journal_mode=WAL")
         return c
 
     def q(self, sql: str, args=()):
-        return self.conn.execute(sql if self.pg else sql.replace("%s", "?"), args)
+        """The connection may be shared with stores of another schema, so tables are named in full."""
+        return self.conn.execute(sql.replace("kms_", f"{self.schema}.kms_") if self.pg else sql.replace("%s", "?"), args)
 
 
 class Pkcs11KeyManager(KeyManager):
-    def __init__(self, module: str, token_label: str, pin: str, catalog: str, catalog_schema: str = "ucp_kms"):
+    def __init__(self, module: str, token_label: str, pin: str, catalog: str, catalog_schema: str = "ucp_kms", share=None):
         self._lib = pkcs11.lib(module)
         self._token = self._lib.get_token(token_label=token_label)
         try:
@@ -103,14 +84,14 @@ class Pkcs11KeyManager(KeyManager):
         except UserAlreadyLoggedIn:                    # PKCS#11 login is per process; later sessions share it
             self._session = self._token.open(rw=True)
         self._hsm = threading.Lock()                  # PKCS#11 sessions are not shared across threads
-        self._cat = _Catalog(catalog, catalog_schema)
+        self._cat = _Catalog(catalog, catalog_schema, share)
 
     def algorithms(self):
         return {a: sorted(v["purposes"]) for a, v in ALGORITHMS.items() if v["status"] == "APPROVED"}
 
     # ---- catalog -------------------------------------------------------------------------------------
     def _log(self, ctx, op, ref, ok=True):
-        self._cat.q("INSERT INTO kms_audit(tenant, op, key_ref, ok) VALUES(%s,%s,%s,%s)", (ctx.tenant, op, ref, int(ok)))
+        self._cat.q("INSERT INTO kms_audit(tenant, op, key_ref, ok, at_ns) VALUES(%s,%s,%s,%s,%s)", (ctx.tenant, op, ref, int(ok), time.time_ns()))
 
     def _get(self, ctx, ref):
         r = self._cat.q("SELECT tenant, sov, alg, purpose, state, exportable, domain, protection, public FROM kms_keys WHERE ref=%s",
@@ -276,3 +257,6 @@ class Pkcs11KeyManager(KeyManager):
     def audit_log(self, ctx):
         rows = self._cat.q("SELECT tenant, op, key_ref, ok FROM kms_audit WHERE tenant=%s ORDER BY seq", (ctx.tenant,)).fetchall()
         return [{"tenant": t, "op": o, "key_ref": r, "ok": bool(ok)} for t, o, r, ok in rows]
+
+    def prune_audit(self, before_ns):
+        return self._cat.q("DELETE FROM kms_audit WHERE at_ns < %s", (before_ns,)).rowcount

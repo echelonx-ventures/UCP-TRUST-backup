@@ -7,7 +7,7 @@ from ucp_contracts import ActivityFatal, Conflict, Ctx
 
 from ..core.errors import GuardFailed, IllegalTransition, InvalidRequest, NotFound
 from ..core.store import Call, Repository, StateMachine
-from ..core.util import DAY, new_uid
+from ..core.util import DAY, local_id, new_uid
 
 REQUEST_SM = StateMachine("AccessRequest", {
     ("PENDING_APPROVAL", "approve_step"): "PENDING_APPROVAL", ("PENDING_APPROVAL", "approve"): "APPROVED",
@@ -22,6 +22,7 @@ WORKFLOWS = [
         {"name": "manager", "type": "signal", "signal": "manager"}, {"name": "owner", "type": "signal", "signal": "owner"},
         {"name": "fulfill", "activity": "fulfill_access"}]},
 ]
+INVITE_TTL = 7 * DAY
 WORKER_TYPES = {"EMPLOYEE": "PRN.HUM.WRK.EMPLOYEE", "CONTRACTOR": "PRN.HUM.WRK.CONTRACTOR", "INTERN": "PRN.HUM.WRK.INTERN"}
 
 
@@ -34,6 +35,7 @@ class GovernanceService:
         self.relationships = relationships
         self.clock = clock
         self.system = system                     # ctx -> {"iga_principal": uid, "iga_grant": uid, "root_scope": uid}
+        self.before_joiner: list = []            # fn(ctx): may refuse another person (the plan's limit)
         self.requests = Repository(store, "access_request", clock)
         self.items = Repository(store, "certification_item", clock)
         self.workflow = workflow_factory({"fulfill_access": self._fulfill_activity})
@@ -68,6 +70,8 @@ class GovernanceService:
         ptype = WORKER_TYPES.get(e.get("employment_type", "EMPLOYEE"))
         if not ptype:
             raise InvalidRequest("employment_type must be EMPLOYEE, CONTRACTOR or INTERN")
+        for fn in self.before_joiner:
+            fn(call.ctx)
         uid = self.identity.create_principal(call, ptype, e["display_name"],
                                              [{"namespace": "EMAIL", "value": e["email"]}, {"namespace": "EMPLOYEE_NO", "value": e["employee_no"]}],
                                              {"department": e["department"], "title": e.get("title"), "employment_type": e.get("employment_type", "EMPLOYEE")},
@@ -115,8 +119,34 @@ class GovernanceService:
 
     def _leaver(self, call: Call, e: dict) -> dict:
         start = self.clock.now()
-        uid = self._by_employee_no(call, e["employee_no"])
-        self.identity.deactivate(call, uid, e.get("reason", "LEAVER"))
+        return self._remove(call, self._by_employee_no(call, e["employee_no"]), e.get("reason", "LEAVER"), start)
+
+    # ---- by hand: organizations without an HR connection -----------------------------------------
+    def invite(self, call: Call, name: str, email: str, department: str, manager: str | None = None) -> tuple[str, str]:
+        """A joiner entered by an administrator, who is the manager unless another is named (someone has to approve the person's
+        access requests). Returns the principal and an enrollment code for the caller to mail, never to show."""
+        boss = manager or call.actor
+        if self.identity.get(call, boss)["state"] != "ACTIVE":
+            raise GuardFailed("the manager is not active")
+        uid = self._joiner(call, {"employee_no": f"INV-{local_id(self.clock.now())}", "email": email, "display_name": name, "department": department})["principal"]
+        self.relationships.set_manager(call, uid, boss)
+        self.authn.void_enrollments(call, self.authn.open_enrollments(call, uid))          # the joiner's one-day code
+        return uid, self.authn.issue_enrollment(call, uid, INVITE_TTL)
+
+    def remove(self, call: Call, uid: str, reason: str) -> dict:
+        """The leaver process, started by an administrator. Administrators lose their administrative grants first, on purpose."""
+        if not reason:
+            raise InvalidRequest("a reason is required")
+        if uid == call.actor:
+            raise GuardFailed("ask another administrator to remove you")
+        if not self.identity.get(call, uid)["principal_type"].startswith("PRN.HUM.WRK."):
+            raise GuardFailed("only people who work here can be removed this way")
+        if self.authority.grants_of(call, uid, "ADMIN_AUTHORITY"):
+            raise GuardFailed("this person is an administrator; end that first, under Administrators")
+        return self._remove(call, uid, reason, self.clock.now())
+
+    def _remove(self, call: Call, uid: str, reason: str, start: int) -> dict:
+        self.identity.deactivate(call, uid, reason)
         sessions = self.authn.revoke_all_sessions(call, uid, "PRINCIPAL_DEACTIVATED")
         grants = self.authority.revoke_all_for(self._iga(call.ctx), uid, "LEAVER")
         authenticators = self.authn.revoke_all_authenticators(call, uid, "LEAVER")

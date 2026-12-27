@@ -6,11 +6,14 @@ request inputs, the policy bundle version and the trust/risk model versions, so 
 
 Correctness rules this implementation follows:
 
-- **Time-variance is a key input.** Trust decays and risk factors are time-based, so the key carries a time bucket
-  of `ttl`. Outside the bucket the entry is a miss.
-- **Event invalidation.** Some inputs are not in the bundle and not time-based — chiefly consent (the LAW 7 gate is
-  evaluated outside the policy engine) and open breach incidents (they raise risk). Callers bump the epoch on those
-  events. Revoking a session or a grant invalidates just that subject's entries.
+- **Changes to access take effect at once, in every process.** The key carries the tenant's access generation, a counter
+  in the aggregate store (`core.store.Generation`) that the container bumps on every write a decision reads: grants,
+  roots, roles, actions, principals, relationships, scopes, fraud alerts, presence and breach incidents. A decision
+  asked for after a revocation has returned can therefore never be answered from before it.
+- **The session's strength is a key input**, and the session itself is validated on every request, cached or not.
+- **Time.** Trust decays and policies can read the clock, so the key carries a time bucket of `ttl`, and an entry never
+  outlives the first expiry among the subject's grants.
+- **Decisions about a data subject's personal data are not cached** (LAW 7): consent can be withdrawn or lapse.
 - **Only replayable outcomes are cached.** PERMIT, PERMIT_WITH_OBLIGATIONS and DENY are stable given the inputs and
   versions. CHALLENGE and DEFER depend on the live session and a reviewer, so they are never cached; a step-up that
   satisfies them changes the session and therefore the key anyway.
@@ -33,8 +36,7 @@ class DecisionCache:
         self.ttl_ns = ttl_ns
         self.max_entries = max_entries
         self._lock = threading.Lock()
-        self._entries: dict[str, dict] = {}          # key -> {value, subject, expires_at}
-        self._by_subject: dict[str, set] = {}        # subject -> keys (for scoped invalidation)
+        self._entries: dict[str, dict] = {}          # key -> {value, expires_at}
         self.epoch = 0                               # bumped by global invalidating events
         self.hits = 0
         self.misses = 0
@@ -66,39 +68,28 @@ class DecisionCache:
             self.hits += 1
             return json.loads(e["value"])
 
-    def put(self, key: str, subject: str, value: dict) -> None:
+    def put(self, key: str, value: dict, valid_until: int | None = None) -> None:
+        """valid_until: when something the decision rests on expires by itself (a time-limited grant)."""
         if value.get("outcome") not in CACHEABLE:
             return
         blob = json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+        expires = self.clock.now() + self.ttl_ns
         with self._lock:
             if len(self._entries) >= self.max_entries:
                 self._evict()
-            self._entries[key] = {"value": blob, "subject": subject, "expires_at": self.clock.now() + self.ttl_ns}
-            self._by_subject.setdefault(subject, set()).add(key)
+            self._entries[key] = {"value": blob, "expires_at": expires if valid_until is None else min(expires, valid_until)}
 
     # ---- invalidation ------------------------------------------------------------------------------------------------
     def invalidate_all(self) -> None:
-        """A global invalidating event: consent withdrawal, a breach incident opening, an isolation-tier change."""
+        """Empties this process's cache (an operator's request, a changed model). Changes to access do not rely on this:
+        they move the access generation in the key, which every process sees."""
         with self._lock:
             self.epoch += 1
             self._entries.clear()
-            self._by_subject.clear()
-
-    def invalidate_subject(self, subject: str) -> None:
-        """A session, grant or role assignment for this subject changed: its decisions are no longer valid."""
-        with self._lock:
-            for key in self._by_subject.pop(subject, ()):
-                self._entries.pop(key, None)
 
     # ---- housekeeping -------------------------------------------------------------------------------------------------
     def _drop(self, key: str) -> None:
-        e = self._entries.pop(key, None)
-        if e is not None:
-            s = self._by_subject.get(e["subject"])
-            if s is not None:
-                s.discard(key)
-                if not s:
-                    self._by_subject.pop(e["subject"], None)
+        self._entries.pop(key, None)
 
     def _evict(self) -> None:
         """Expires stale entries; if the cache is still full, drops the entries that expire soonest."""

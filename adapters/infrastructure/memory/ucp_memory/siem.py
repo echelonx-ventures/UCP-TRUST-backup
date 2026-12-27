@@ -11,10 +11,10 @@ from ucp_contracts import SecurityEventSink
 
 
 class InMemorySecurityEventSink(SecurityEventSink):
-    def __init__(self, fail_after: int = 0, available: bool = True):
+    def __init__(self, fail_after: int = 0, available: bool = True, max_events: int = 10_000):
         """`fail_after` makes the sink raise Unavailable after that many events (chaos testing of the retry path)."""
         self.events: list = []
-        self.by_tenant: dict = {}
+        self.max_events = max_events      # the oldest go first: a server without a SIEM must not grow without bound
         self.fail_after = fail_after
         self.available = available
         self._lock = threading.Lock()
@@ -29,13 +29,12 @@ class InMemorySecurityEventSink(SecurityEventSink):
             if self.fail_after and len(self.events) >= self.fail_after:
                 raise Unavailable("the SIEM sink is full (fault injection)")
             self.events.extend(events)
-            for e in events:
-                self.by_tenant.setdefault(e["tenant"], []).append(e)
+            del self.events[:-self.max_events]
         return len(events)
 
     def for_tenant(self, tenant: str, category: str | None = None) -> list[dict]:
-        out = list(self.by_tenant.get(tenant, []))
-        return [e for e in out if category is None or e["category"] == category]
+        with self._lock:
+            return [e for e in self.events if e["tenant"] == tenant and (category is None or e["category"] == category)]
 
     def categories(self, tenant: str) -> dict:
         out: dict = {}
@@ -46,4 +45,3 @@ class InMemorySecurityEventSink(SecurityEventSink):
     def reset(self) -> None:
         with self._lock:
             self.events.clear()
-            self.by_tenant.clear()

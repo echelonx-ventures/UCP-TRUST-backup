@@ -186,6 +186,32 @@ class SqliteAggregateStore(AggregateStore):
         with self._lock:
             self.db.executemany("DELETE FROM outbox WHERE id=? AND tenant=? AND sov=?", [(i, ctx.tenant, ctx.sovereign) for i in entry_ids])
 
+    def _drop(self, sql, args, delete):
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self.db.execute(sql, args).fetchall()
+                for d in delete:
+                    self.db.executemany(d, rows)
+                self.db.execute("COMMIT")
+                return len(rows)
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def prune_versions(self, ctx, before_ns, limit=5000):
+        return self._drop("SELECT o.tenant, o.sov, o.kind, o.uid, o.version FROM versions o JOIN versions n ON n.tenant=o.tenant AND n.sov=o.sov AND "
+                          "n.kind=o.kind AND n.uid=o.uid AND n.version=o.version+1 WHERE o.tenant=? AND o.sov=? AND o.tx_ns<? AND n.tx_ns<=? LIMIT ?",
+                          (ctx.tenant, ctx.sovereign, before_ns, before_ns, limit),
+                          ["DELETE FROM versions WHERE tenant=? AND sov=? AND kind=? AND uid=? AND version=?"])
+
+    def purge(self, ctx, kind, before_ns, limit=5000):
+        which, args = ("v.deleted=1", ()) if kind is None else ("v.kind=?", (kind,))
+        return self._drop(f"SELECT v.tenant, v.sov, v.kind, v.uid FROM versions v WHERE v.tenant=? AND v.sov=? AND {which} AND v.tx_ns<? AND NOT EXISTS "
+                          "(SELECT 1 FROM versions n WHERE n.tenant=v.tenant AND n.sov=v.sov AND n.kind=v.kind AND n.uid=v.uid AND n.version>v.version) LIMIT ?",
+                          (ctx.tenant, ctx.sovereign, *args, before_ns, limit),
+                          [f"DELETE FROM {t} WHERE tenant=? AND sov=? AND kind=? AND uid=?" for t in ("versions", "fields")])
+
     def placement(self, ctx):
         return self._placements[ctx.sovereign]
 
@@ -221,7 +247,7 @@ class SqliteLedgerStore(LedgerStore):
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 pos, head = self._head(ctx, segment)
-                if expected_prev_hash != head:
+                if expected_prev_hash is not None and expected_prev_hash != head:
                     raise Conflict("expected_prev_hash does not match head")
                 h = hashlib.sha256(head + data).digest()
                 self.db.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?)", (ctx.tenant, ctx.sovereign, segment, pos + 1, bytes(data), head, h))
@@ -338,7 +364,7 @@ class SqliteEventStream(EventStream):
                     primary.execute("COMMIT")
                     return r[0], r[1]
                 if cap is not None:
-                    total = primary.execute("SELECT COUNT(*) FROM log WHERE name=?", (name,)).fetchone()[0]
+                    total = primary.execute("SELECT COALESCE(SUM(n),0) FROM (SELECT MAX(off)+1 AS n FROM log WHERE name=? GROUP BY part)", (name,)).fetchone()[0]
                     slowest = primary.execute("SELECT MIN(t) FROM (SELECT SUM(committed) AS t FROM groups WHERE name=? GROUP BY grp)",
                                               (name,)).fetchone()[0]
                     if total - (slowest or 0) >= cap:
@@ -354,6 +380,15 @@ class SqliteEventStream(EventStream):
             except BaseException:
                 primary.execute("ROLLBACK")
                 raise
+
+    def trim(self, ctx, stream, keep):
+        name, n = self._n(ctx, stream), 0
+        with self._lock:
+            for p in range(self._meta(name)[0]):
+                for db in self.dbs:
+                    n += db.execute("DELETE FROM log WHERE name=? AND part=? AND off <= (SELECT MAX(off) FROM log WHERE name=? AND part=?) - ?",
+                                    (name, p, name, p, max(1, keep))).rowcount
+        return n // len(self.dbs)
 
     def _group(self, name, group):
         parts, _ = self._meta(name)

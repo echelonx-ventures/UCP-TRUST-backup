@@ -90,6 +90,30 @@ class FederationService:
     def verify(self, call: Call, data: bytes, signature: bytes) -> bool:
         return self.kms.verify(call.ctx, "ED25519", self.public_key(call), data, signature)
 
+    def _lazy(self, call: Call, kind: str, event: str, make) -> dict:
+        """A record created on first use; when two requests make it at once, one of them wins."""
+        repo = Repository(self.partners.store, kind, self.clock)
+        try:
+            return repo.get(call, "default")[0]
+        except NotFound:
+            try:
+                repo.create(system_call(call.ctx, "federation"), "default", {**make(), "state": "ACTIVE"}, event, {})
+            except AlreadyExists:
+                pass
+            return repo.get(call, "default")[0]
+
+    def _rsa_key(self, call: Call) -> str:
+        return self._lazy(call, "oidc_rsa", "federation.token_key_created", lambda: {
+            "key_ref": self.kms.generate(call.ctx, "RSA-2048", {"SIGN"}, "SOFTWARE", f"kd-{call.ctx.sovereign}")})["key_ref"]
+
+    def token_keys(self, call: Call) -> dict:
+        """Algorithm -> public key, for every key tokens may be signed with. Both are published from the start: applications
+        remember the key set, and must find the key of a token issued later."""
+        return {"EdDSA": self.public_key(call), "RS256": self.kms.get_public(call.ctx, self._rsa_key(call))}
+
+    def sign_token(self, call: Call, alg: str, data: bytes) -> bytes:
+        return self.sign(call, data) if alg == "EdDSA" else self.kms.sign(call.ctx, self._rsa_key(call), data)
+
     def issuer(self, tenant: str) -> str:
         return f"{self.issuer_base}/oidc/{tenant}"
 
@@ -98,11 +122,13 @@ class FederationService:
                          scope: str | None = None, allowed_scopes: list[str] | None = None, subject_type: str = "PAIRWISE",
                          released_roles: list[str] | None = None, post_logout_redirect_uris: list[str] | None = None,
                          criticality: str = "LOW", classification: str = "INTERNAL", min_acr: str | None = None,
-                         supported_obligations: list[str] | None = None, protocol: str = "OIDC") -> tuple[dict, str | None]:
+                         supported_obligations: list[str] | None = None, protocol: str = "OIDC", token_alg: str = "RS256") -> tuple[dict, str | None]:
         if not SLUG_RE.match(slug or ""):
             raise InvalidRequest("slug must be 2–32 lower-case letters, digits or '_' and start with a letter")
         if protocol != "OIDC":
             raise InvalidRequest("protocol adapters available: OIDC")
+        if token_alg not in ("RS256", "EdDSA"):
+            raise InvalidRequest("token_alg must be RS256 or EdDSA")
         if client_type not in ("CONFIDENTIAL", "PUBLIC"):
             raise InvalidRequest("client_type must be CONFIDENTIAL or PUBLIC")
         if subject_type not in ("PAIRWISE", "PUBLIC"):
@@ -128,7 +154,7 @@ class FederationService:
                "post_logout_redirect_uris": post_logout_redirect_uris or [], "allowed_scopes": sorted(allowed),
                "subject_type": subject_type, "sector": urlparse(redirect_uris[0]).hostname, "released_roles": released_roles or [],
                "scope": scope or self.system(call.ctx)["root_scope"], "classification": classification, "min_acr": min_acr,
-               "supported_obligations": supported_obligations or ["LOG_ENHANCED"], "fal_ceiling": "FAL2", "state": "ACTIVE"}
+               "supported_obligations": supported_obligations or ["LOG_ENHANCED"], "token_alg": token_alg, "fal_ceiling": "FAL2", "state": "ACTIVE"}
         self.partners.create(call, client_id, doc, "federation.partner.registered",
                              {"client_id": client_id, "slug": slug, "action": action, "protocol": protocol})
         return self._public(doc), secret
@@ -289,18 +315,14 @@ class FederationService:
         return {"claims": claims, "acr": acr, "auth_time": s["auth_time"], "sid": sid}
 
     def _saml_key(self, call: Call) -> dict:
-        repo = Repository(self.partners.store, "saml_idp", self.clock)
-        try:
-            return repo.get(call, "default")[0]
-        except NotFound:
+        def make():
             from .saml import certificate_for
             ref = self.kms.generate(call.ctx, "RSA-2048", {"SIGN"}, "SOFTWARE", f"kd-{call.ctx.sovereign}")
             spki = self.kms.get_public(call.ctx, ref)
             cert = certificate_for(f"{self.issuer_base}/saml/{call.ctx.tenant}"[-64:], call.ctx.tenant, spki, self.clock.now(),
                                    lambda tbs: self.kms.sign(call.ctx, ref, tbs))
-            doc = {"key_ref": ref, "certificate": cert.hex(), "state": "ACTIVE"}
-            repo.create(system_call(call.ctx, "federation"), "default", doc, "federation.saml.key_created", {})
-            return doc
+            return {"key_ref": ref, "certificate": cert.hex()}
+        return self._lazy(call, "saml_idp", "federation.saml.key_created", make)
 
     def saml_certificate(self, call: Call) -> bytes:
         return bytes.fromhex(self._saml_key(call)["certificate"])

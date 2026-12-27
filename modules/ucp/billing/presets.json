@@ -1,0 +1,67 @@
+[
+ {"preset": "stripe", "name": "Stripe",
+  "help": "In Stripe: create a product with a recurring price for each plan item, copy a secret key, and add a webhook endpoint with the address shown here for checkout.session.completed and all customer.subscription events. Turn on the customer portal there.",
+  "definition": {
+   "fields": [{"name": "api_key", "label": "Secret key", "secret": true}, {"name": "webhook_secret", "label": "Webhook signing secret", "secret": true}],
+   "base_url": "https://api.stripe.com", "encoding": "form", "auth": {"type": "basic", "username": "{api_key}", "password": ""},
+   "requests": {
+    "test": {"method": "GET", "path": "/v1/prices?limit=1"},
+    "checkout": {"method": "POST", "path": "/v1/checkout/sessions", "url": "url", "body": {
+      "mode": "subscription", "line_items": {"$each": "items", "do": {"price": "{price_ref}", "quantity": "{quantity}"}},
+      "client_reference_id": "{tenant}", "customer_email": "{email}", "success_url": "{success_url}", "cancel_url": "{cancel_url}",
+      "subscription_data": {"metadata": {"tenant": "{tenant}", "plan": "{plan}"}, "trial_period_days": {"$if": "trial_days", "value": "{trial_days}"}}}},
+    "fetch": {"method": "GET", "path": "/v1/subscriptions/{subscription_id}"},
+    "quantity": {"method": "POST", "path": "/v1/subscription_items/{item_id}", "body": {"quantity": "{quantity}"}},
+    "cancel": {"method": "POST", "path": "/v1/subscriptions/{subscription_id}", "body": {"cancel_at_period_end": true}},
+    "portal": {"method": "POST", "path": "/v1/billing_portal/sessions", "url": "url", "body": {"customer": "{customer_id}", "return_url": "{success_url}"}}},
+   "subscription": {"id": "id", "status": "status", "customer_id": "customer", "item_id": "items.data[price.id={seat_price}].id",
+     "period_end": "items.data.0.current_period_end", "tenant": "metadata.tenant", "plan": "metadata.plan"},
+   "statuses": {"active": "ACTIVE", "trialing": "ACTIVE", "past_due": "PAST_DUE", "unpaid": "PAST_DUE", "paused": "PAST_DUE", "incomplete": "PENDING", "incomplete_expired": "ENDED", "canceled": "ENDED"},
+   "webhook": {"signature": {"header": "Stripe-Signature", "format": "pairs", "separator": ",", "timestamp": "t", "signature": "v1", "payload": "{timestamp}.{body}", "algorithm": "sha256", "encoding": "hex", "tolerance_s": 300, "secret": "{webhook_secret}"},
+     "event_type": "type", "events": {"checkout.session.completed": "data.object.subscription", "customer.subscription.*": "data.object.id"}}}},
+ {"preset": "razorpay", "name": "Razorpay",
+  "help": "In Razorpay: create a plan (its ID is the price reference), copy an API key ID and secret, and add a webhook with the address shown here for all subscription events. One item per plan. Subscriptions paid by UPI or e-mandate cannot change the number of people automatically.",
+  "definition": {
+   "fields": [{"name": "key_id", "label": "Key ID", "secret": false}, {"name": "key_secret", "label": "Key secret", "secret": true},
+     {"name": "webhook_secret", "label": "Webhook secret", "secret": true}, {"name": "cycles", "label": "Number of billing periods to authorize", "secret": false, "hint": "for example 120 for ten years of monthly payments"}],
+   "max_items": 1, "base_url": "https://api.razorpay.com", "encoding": "json", "auth": {"type": "basic", "username": "{key_id}", "password": "{key_secret}"},
+   "requests": {
+    "test": {"method": "GET", "path": "/v1/plans?count=1"},
+    "checkout": {"method": "POST", "path": "/v1/subscriptions", "url": "short_url", "body": {"plan_id": "{first_price}", "quantity": "{quantity}", "total_count": "{cycles}",
+      "start_at": {"$if": "trial_end", "value": "{trial_end}"}, "notes": {"tenant": "{tenant}", "plan": "{plan}"}}},
+    "fetch": {"method": "GET", "path": "/v1/subscriptions/{subscription_id}"},
+    "quantity": {"method": "PATCH", "path": "/v1/subscriptions/{subscription_id}", "body": {"quantity": "{quantity}", "schedule_change_at": "now"}},
+    "cancel": {"method": "POST", "path": "/v1/subscriptions/{subscription_id}/cancel", "body": {"cancel_at_cycle_end": true}}},
+   "subscription": {"id": "id", "status": "status", "customer_id": "customer_id", "period_end": "current_end", "tenant": "notes.tenant", "plan": "notes.plan"},
+   "statuses": {"created": "PENDING", "authenticated": "ACTIVE", "active": "ACTIVE", "pending": "PAST_DUE", "halted": "PAST_DUE", "paused": "PAST_DUE", "cancelled": "ENDED", "completed": "ENDED", "expired": "ENDED"},
+   "webhook": {"signature": {"header": "X-Razorpay-Signature", "format": "plain", "payload": "{body}", "algorithm": "sha256", "encoding": "hex", "secret": "{webhook_secret}"},
+     "event_type": "event", "events": {"subscription.*": "payload.subscription.entity.id"}}}},
+ {"preset": "paddle", "name": "Paddle",
+  "help": "Paddle's payment form opens on a page of your own website that includes Paddle.js: set that page as the default payment link in Paddle first, and have the website approved. Then create prices, copy an API key, and add a notification destination with the address shown here for all subscription events. For testing use https://sandbox-api.paddle.com. Trials with a card are set on the price in Paddle.",
+  "definition": {
+   "fields": [{"name": "api_url", "label": "API address", "secret": false, "hint": "https://api.paddle.com, or https://sandbox-api.paddle.com for testing"}, {"name": "api_key", "label": "API key", "secret": true}, {"name": "webhook_secret", "label": "Notification secret key", "secret": true}],
+   "base_url": "{api_url}", "encoding": "json", "headers": {"Paddle-Version": "1"}, "auth": {"type": "bearer", "token": "{api_key}"},
+   "requests": {
+    "test": {"method": "GET", "path": "/prices?per_page=1"},
+    "checkout": {"method": "POST", "path": "/transactions", "url": "data.checkout.url", "body": {"items": {"$each": "items", "do": {"price_id": "{price_ref}", "quantity": "{quantity}"}}, "custom_data": {"tenant": "{tenant}", "plan": "{plan}"}}},
+    "fetch": {"method": "GET", "path": "/subscriptions/{subscription_id}"},
+    "quantity": {"method": "PATCH", "path": "/subscriptions/{subscription_id}", "body": {"items": {"$each": "items", "do": {"price_id": "{price_ref}", "quantity": "{quantity}"}}, "proration_billing_mode": "prorated_next_billing_period"}},
+    "cancel": {"method": "POST", "path": "/subscriptions/{subscription_id}/cancel", "body": {"effective_from": "next_billing_period"}},
+    "portal": {"method": "POST", "path": "/customers/{customer_id}/portal-sessions", "url": "data.urls.general.overview", "body": {"subscription_ids": ["{subscription_id}"]}}},
+   "subscription": {"id": "data.id", "status": "data.status", "customer_id": "data.customer_id", "period_end": "data.current_billing_period.ends_at", "tenant": "data.custom_data.tenant", "plan": "data.custom_data.plan"},
+   "statuses": {"active": "ACTIVE", "trialing": "ACTIVE", "past_due": "PAST_DUE", "paused": "PAST_DUE", "canceled": "ENDED"},
+   "webhook": {"signature": {"header": "Paddle-Signature", "format": "pairs", "separator": ";", "timestamp": "ts", "signature": "h1", "payload": "{timestamp}:{body}", "algorithm": "sha256", "encoding": "hex", "tolerance_s": 300, "secret": "{webhook_secret}"},
+     "event_type": "event_type", "events": {"subscription.*": "data.id"}}}},
+ {"preset": "custom", "name": "Another provider",
+  "help": "Describe your provider's API here, using its documentation. Replace every example value. Any provider works that has an https API, a payment page it hosts, subscriptions, and webhooks signed with HMAC.",
+  "definition": {
+   "fields": [{"name": "api_key", "label": "API key", "secret": true}, {"name": "webhook_secret", "label": "Webhook secret", "secret": true}],
+   "base_url": "https://api.provider.example", "encoding": "json", "auth": {"type": "bearer", "token": "{api_key}"},
+   "requests": {
+    "test": {"method": "GET", "path": "/plans"},
+    "checkout": {"method": "POST", "path": "/checkouts", "url": "url", "body": {"items": {"$each": "items", "do": {"price": "{price_ref}", "quantity": "{quantity}"}}, "email": "{email}", "return_url": "{success_url}", "metadata": {"tenant": "{tenant}", "plan": "{plan}"}}},
+    "fetch": {"method": "GET", "path": "/subscriptions/{subscription_id}"}},
+   "subscription": {"id": "id", "status": "status", "customer_id": "customer", "period_end": "current_period_end", "tenant": "metadata.tenant", "plan": "metadata.plan"},
+   "statuses": {"active": "ACTIVE", "past_due": "PAST_DUE", "pending": "PENDING", "canceled": "ENDED"},
+   "webhook": {"signature": {"header": "X-Signature", "format": "plain", "payload": "{body}", "algorithm": "sha256", "encoding": "hex", "secret": "{webhook_secret}"}, "event_type": "type", "events": {"subscription.*": "data.id"}}}}
+]
