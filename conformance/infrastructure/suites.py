@@ -215,6 +215,39 @@ def agg_nul(factory):
     check(s.load(A, "doc", "ok")[0]["x"] == "fine", "normal documents still work")
 
 
+@test("AGG", "CT-AGG-08 clean-up removes exactly what no permitted read can return")
+def agg_cleanup(factory):
+    clock = TestClock()
+    s = factory(clock=clock)
+    B = Ctx("tenant-b", A.sovereign)
+    for i in range(4):
+        s.save(A, "doc", "d", i, {"n": i}, [])
+        s.save(B, "doc", "d", i, {"n": i}, [])
+    s.save(A, "doc", "quiet", 0, {"n": 7}, [])
+    cut = clock()
+    before = s.load_as_of(A, "doc", "d", cut)
+    v = s.save(A, "doc", "d", 4, {"n": 4}, [])
+    check(s.prune_versions(A, cut) == 3, "wrong number of superseded versions removed")
+    check(s.load_as_of(A, "doc", "d", cut) == before, "a view at the cut-off changed")
+    check(s.load(A, "doc", "d") == ({"n": 4}, v) and s.load(A, "doc", "quiet")[0] == {"n": 7}, "a current version was removed")
+    raises(NotFound, s.load_as_of, A, "doc", "d", cut - 1000)
+    check(s.load_as_of(B, "doc", "d", cut) == {"n": 3} and s.prune_versions(A, cut) == 0, "another tenant was touched, or not finished")
+    s.save(A, "session", "old", 0, {"st": "x"}, [])
+    s.save(A, "session", "used", 0, {"st": "x"}, [])
+    cut = clock()
+    s.save(A, "session", "used", 1, {"st": "x"}, [])
+    s.save(A, "session", "new", 0, {"st": "x"}, [])
+    check(s.purge(A, "session", cut) == 1 and s.query(A, "session", "st", "x") == ["new", "used"], "purge took the wrong documents")
+    raises(NotFound, s.load, A, "session", "old")
+    raises(NotFound, s.load_as_of, A, "session", "old", clock())
+    check(s.save(A, "session", "old", 0, {"st": "y"}, []) == 1, "a purged document cannot be created again")
+    s.delete(A, "session", "old", 1)
+    check(s.purge(A, None, clock()) == 1 and s.purge(A, None, clock()) == 0 and s.load(A, "session", "new")[1] == 1, "tombstones not removed once")
+    for i in range(5):
+        s.save(A, "many", f"m{i}", 0, {"st": "m"}, [])
+    check([s.purge(A, "many", clock(), 2) for _ in range(4)] == [2, 2, 1, 0], "the batch size is not honoured")
+
+
 # ======================= CT-LED: Ledger Store =================================================
 def verify_chain(records):
     prev = GENESIS
@@ -293,6 +326,30 @@ def led_seal_iso(factory):
     check(isinstance(s.seal(A, "seg", 3, b"sig"), str), "seal did not return a reference")
     raises(Invalid, s.seal, A, "seg", 10, b"sig")
     check(s.read(B, "seg") == [] and s.read(A_US, "seg") == [], "segment visible across tenant or sovereign")
+
+
+@test("LED", "CT-LED-07 appending at the head: concurrent writers all succeed and the chain stays whole")
+def led_at_head(factory):
+    s, bad = factory(), []
+
+    def work(w):
+        for i in range(15):
+            try:
+                s.append(A, "busy", b"%d/%d" % (w, i), None)
+            except Exception as ex:  # noqa: BLE001
+                bad.append(repr(ex))
+    ts = [threading.Thread(target=work, args=(w,)) for w in range(12)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    recs = s.read(A, "busy", 0, 1000)
+    check(not bad and len(recs) == 180, f"{len(recs)} of 180 records, {bad[:2]}")
+    check(len({r.data for r in recs}) == 180 and [r.position for r in recs] == list(range(180)), "records lost, doubled or out of place")
+    verify_chain(recs)
+    for w in range(12):
+        mine = [r.data for r in recs if r.data.startswith(b"%d/" % w)]
+        check(mine == [b"%d/%d" % (w, i) for i in range(15)], "one writer's records changed order")
 
 
 # ======================= CT-MSG: Event Stream =====================================================
@@ -378,6 +435,23 @@ def msg_iso(factory):
     s.publish(A, "s", "k", "e", b"secret")
     raises(NotFound, s.poll, B, "s", "g")
     raises(NotFound, s.poll, A_US, "s", "g")
+
+
+@test("MSG", "CT-MSG-06 trimming keeps the newest records, their offsets and the order")
+def msg_trim(factory):
+    s = factory()
+    s.create_stream(A, "t", 1)
+    where = [s.publish(A, "t", "k", f"e{i}", b"%d" % i) for i in range(10)]
+    first = s.poll(A, "t", "early", 3)
+    s.ack(A, "t", "early", 0, first[-1].offset)
+    check(s.trim(A, "t", 4) == 6 and s.trim(A, "t", 4) == 0, "wrong number trimmed")
+    check(s.publish(A, "t", "k", "e9", b"9") == where[9], "a kept event lost its idempotency")
+    check(s.publish(A, "t", "k", "e10", b"10")[1] == 10, "offsets changed")
+    for group in ("early", "late"):
+        got = s.poll(A, "t", group, 100)
+        check([r.event_id for r in got] == ["e6", "e7", "e8", "e9", "e10"] and [r.offset for r in got] == [6, 7, 8, 9, 10], f"{group}: {[r.event_id for r in got]}")
+        s.ack(A, "t", group, 0, got[-1].offset)
+    check(s.trim(A, "t", 0) == 4 and s.poll(A, "t", "fresh", 10)[0].event_id == "e10", "the newest record must stay")
 
 
 # ======================= CT-SRCH: Search Index ======================================================

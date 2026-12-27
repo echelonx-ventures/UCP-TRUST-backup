@@ -39,7 +39,7 @@ class ConsentService:
         self.templates = Repository(store, "consent_template", clock)
         self.records = Repository(store, "consent_record", clock)
         self.bases = Repository(store, "lawful_basis", clock)
-        self.withdrawal_observers: list = []     # fn(call, subject, purposes): the decision cache invalidates (LAW 7 gate)
+        self.withdrawal_observers: list = []     # fn(call, subject, purposes)
 
     # ---- templates ---------------------------------------------------------------------------------
     def publish_template(self, call: Call, key: str, version: str, purposes: list[dict], data_categories: list[str],

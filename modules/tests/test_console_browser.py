@@ -7,6 +7,7 @@ Needs `pip install playwright` and Google Chrome; skipped otherwise.
 import base64
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -21,6 +22,9 @@ import ucp  # noqa: E402,F401
 from ucp.api.http import Api, serve  # noqa: E402
 from ucp.app.container import Container  # noqa: E402
 from ucp.authentication import factors  # noqa: E402
+from ucp.core.store import system_call  # noqa: E402
+from ucp.ops.platform_settings import PLATFORM  # noqa: E402
+from ucp_memory.integrations import NoMessageChannel  # noqa: E402
 
 try:
     from playwright.sync_api import expect, sync_playwright
@@ -121,7 +125,7 @@ class ConsoleInBrowser(BrowserTest):
 
         # --- enrollment: password, authenticator, device key ---
         page.goto(f"{self.origin}/ui/#enroll")
-        page.get_by_label("Organization ID").fill(tenant)
+        page.get_by_label("Organization", exact=True).fill(tenant)
         page.get_by_label("Work email").fill("ada@acme.test")
         page.get_by_label("Enrollment code").fill(ada["enrollment_code"])
         page.get_by_label("New password").fill("correct horse battery staple")
@@ -183,6 +187,38 @@ class ConsoleInBrowser(BrowserTest):
         expect(page.get_by_text("wiki-user assigned")).to_be_visible()
         expect(page.get_by_role("cell", name="wiki-user")).to_be_visible()            # the detail view shows the new role
         shot(page, "people")
+
+        # --- someone lost their phone: reset their sign-in; they follow the emailed link ---
+        from ucp.core.store import system_call
+        sc = system_call(self.c.ctx_for(tenant), "t")
+        lou = self.c.identity.create_principal(sc, "PRN.HUM.WRK.EMPLOYEE", "Lou Loss", [{"namespace": "EMAIL", "value": "lou@acme.test"}], verified_by="T")
+        self.c.identity.activate(sc, lou)
+        page.get_by_label("Search people").fill("lou")
+        page.get_by_role("cell", name="Lou Loss").click()
+        page.get_by_label("Reason").fill("lost phone, checked by video call")
+        page.get_by_role("button", name="Reset sign-in").click()
+        page.get_by_role("dialog").get_by_role("button", name="Reset", exact=True).click()
+        expect(page.get_by_text("Reset; the new code was emailed")).to_be_visible()
+        shot(page, "reset-sign-in")
+        other = self.browser.new_context()
+        p2 = other.new_page()
+        p2.goto(next(w for w in self.c.channel.last_to("lou@acme.test")["body"].split() if "#enroll" in w))
+        expect(p2.get_by_label("Organization", exact=True)).to_have_value(tenant)
+        expect(p2.get_by_label("Enrollment code")).not_to_have_value("")
+        self.assertNotIn("code=", p2.url)
+        p2.get_by_label("Work email").fill("lou@acme.test")
+        p2.get_by_label("New password").fill("copper meadow whistle")
+        p2.get_by_label("Repeat password").fill("copper meadow whistle")
+        p2.get_by_role("button", name="Set password").click()
+        expect(p2.locator("#totp-secret")).to_be_visible()
+        other.close()
+        # --- changing one's own password, with a two-factor session ---
+        page.goto(f"{self.origin}/ui/#home")
+        page.get_by_role("button", name="Change password").click()
+        page.get_by_label("New password").fill("silver orchard compass")
+        page.get_by_label("Repeat password").fill("silver orchard compass")
+        page.get_by_role("dialog").get_by_role("button", name="Change password").click()
+        expect(page.get_by_text("Password changed")).to_be_visible()
 
         # --- single sign-on: the app sends the browser to /authorize; the console finishes it ---
         verifier = "v" * 64
@@ -308,6 +344,469 @@ class CustomerConsole(BrowserTest):
         ctx.close()
 
 
+    def test_customer_adds_a_second_step(self):
+        """Password-only customer → code by email → authenticator app → a two-factor session, without signing in again."""
+        from ucp.core.store import Call
+        call = Call(ctx=self.c.ctx_for(self.t["tenant"]), actor="anonymous")
+        r = self.c.registration.start(call, "dee@mail.test", "violet harbor lantern", "Dee")
+        self.c.registration.verify_email(call, r["registration"], self.code("dee@mail.test"))
+        ctx = self.browser.new_context()
+        page = ctx.new_page()
+        problems = []
+        page.on("console", lambda m: problems.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.goto(f"{self.origin}/ui/#login?tenant={self.t['tenant']}")
+        page.get_by_label("Email").fill("dee@mail.test")
+        page.get_by_label("Password").fill("violet harbor lantern")
+        page.get_by_role("button", name="Sign in", exact=True).click()
+        page.get_by_role("button", name="Add a second step").click()
+        expect(page.get_by_label("Code from your email")).to_be_visible()
+        page.get_by_label("Code from your email").fill(self.code("dee@mail.test"))
+        page.get_by_role("button", name="Continue").click()
+        page.get_by_role("button", name="Use an authenticator app").click()
+        secret = page.locator("#totp-secret").inner_text()
+        shot(page, "customer-second-step")
+        page.get_by_label("Authenticator code").fill(totp(secret))
+        page.get_by_role("button", name="Finish").click()
+        expect(page.get_by_role("cell", name="Authenticator app")).to_be_visible()
+        expect(page.get_by_role("button", name="Add a second step")).to_have_count(0)
+        expect(page.locator(".who").get_by_text("AAL2")).to_be_visible()
+        self.assertEqual(problems, [], "browser reported errors (CSP violations or script errors)")
+        ctx.close()
+
+
+    def test_forgotten_password(self):
+        from ucp.core.store import Call
+        call = Call(ctx=self.c.ctx_for(self.t["tenant"]), actor="anonymous")
+        r = self.c.registration.start(call, "fay@mail.test", "violet harbor lantern", "Fay")
+        self.c.registration.verify_email(call, r["registration"], self.code("fay@mail.test"))
+        ctx = self.browser.new_context()
+        page = ctx.new_page()
+        problems = []
+        page.on("console", lambda m: problems.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.goto(f"{self.origin}/ui/#login?tenant={self.t['tenant']}")
+        page.get_by_role("link", name="reset a forgotten password").click()
+        expect(page.get_by_role("heading", name="Reset your password")).to_be_visible()
+        page.get_by_label("Email").fill("fay@mail.test")
+        page.get_by_role("button", name="Send me a link").click()
+        expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
+        page.goto(next(w for w in self.c.channel.last_to("fay@mail.test")["body"].split() if "#recover" in w))
+        expect(page.get_by_role("heading", name="Choose a new password")).to_be_visible()
+        self.assertNotIn("code=", page.url)                       # not left in the address bar
+        shot(page, "recover")
+        page.get_by_label("New password").fill("copper meadow whistle")
+        page.get_by_label("Repeat password").fill("copper meadow whistle")
+        page.get_by_role("button", name="Set new password").click()
+        expect(page.get_by_text("Your password was changed. Sign in.")).to_be_visible()
+        page.get_by_label("Email").fill("fay@mail.test")
+        page.get_by_label("Password").fill("copper meadow whistle")
+        page.get_by_role("button", name="Sign in", exact=True).click()
+        expect(page.get_by_role("heading", name="Account")).to_be_visible()
+        self.assertEqual(problems, [])
+        ctx.close()
+
+
+class CompanySignup(BrowserTest):
+    def test_company_signup(self):
+        self.c.signups.enabled, self.c.signups.terms_url = True, "https://acme.example/terms"
+        ctx = self.browser.new_context()
+        page = ctx.new_page()
+        problems = []
+        page.on("console", lambda m: problems.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.goto(self.origin)                                       # the bare address leads to the console
+        page.get_by_role("link", name="Create one").click()
+        page.get_by_label("Organization name").fill("Kite & Sons Ltd")
+        page.get_by_label("Your name").fill("Kim Kite")
+        page.get_by_label("Your work email").fill("kim@kite.test")
+        page.get_by_label("Privacy rules").select_option("eu")
+        page.get_by_label("Second administrator's name").fill("Lee Kite")
+        page.get_by_label("Second administrator's email").fill("lee@kite.test")
+        page.get_by_role("button", name="Continue").click()
+        expect(page.get_by_text("Please accept the terms first")).to_be_visible()
+        page.get_by_label("I accept the").check()
+        shot(page, "signup")
+        page.get_by_role("button", name="Continue").click()
+        expect(page.get_by_role("heading", name="Check your email")).to_be_visible()
+        page.goto(next(w for w in self.c.channel.last_to("kim@kite.test")["body"].split() if "#signup" in w))
+        page.get_by_role("button", name="Create my organization").click()
+        expect(page.get_by_role("heading", name="Set up your account")).to_be_visible()
+        expect(page.get_by_label("Work email")).to_have_value("kim@kite.test")
+        self.assertNotIn("code=", page.url)
+        page.get_by_label("New password").fill("correct horse battery staple")
+        page.get_by_label("Repeat password").fill("correct horse battery staple")
+        page.get_by_role("button", name="Set password").click()
+        page.get_by_role("button", name="I've added it").click()
+        page.get_by_role("button", name="Create device key").click()
+        page.get_by_role("button", name="Continue to sign-in").click()
+        page.get_by_role("button", name="Sign in with this device").click()
+        expect(page.get_by_role("heading", name="Account")).to_be_visible()
+        page.get_by_role("link", name="People").click()
+        page.get_by_text("Invite a person").click()
+        page.get_by_label("Name", exact=True).fill("Max Miller")
+        page.get_by_label("Work email").fill("max@kite.test")
+        page.get_by_label("Department").fill("Ops")
+        page.get_by_role("button", name="Send invitation").click()
+        expect(page.get_by_text("Invitation sent to max@kite.test")).to_be_visible()
+        page.get_by_role("cell", name="Max Miller").click()
+        page.get_by_label("Why they are leaving").fill("contract ended")
+        shot(page, "people-invite")
+        page.get_by_role("button", name="Remove", exact=True).click()
+        page.get_by_role("dialog").get_by_role("button", name="Remove").click()
+        expect(page.get_by_text("Max Miller was removed")).to_be_visible()
+        self.assertEqual(problems, [])
+        ctx.close()
+
+
+class OperatorConsole(BrowserTest):
+    def test_the_business_is_set_up_on_screen(self):
+        """Provider, keys, plan, rules and sign-up without a command or a file; then a company subscribes."""
+        from tests.test_billing import FakeProvider, KEY
+        import hashlib
+        import hmac
+        pay = FakeProvider()
+        self.addCleanup(pay.server_close)
+        self.addCleanup(pay.shutdown)
+        self.c.billing.call_out.allow_loopback = True
+        ctx = self.browser.new_context()
+        page = ctx.new_page()
+        problems = []
+        page.on("console", lambda m: problems.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.add_init_script("document.addEventListener('securitypolicyviolation', e => console.error('CSP violation: ' + e.violatedDirective))")
+        page.goto(f"{self.origin}/ui/#operator")
+        page.get_by_label("Your name").fill("sam")
+        page.get_by_label("Platform key").fill("wrong")
+        page.get_by_role("button", name="Open").click()
+        expect(page.get_by_role("alert").get_by_text("platform key required")).to_be_visible()
+        page.get_by_label("Platform key").fill("pk")
+        page.get_by_role("button", name="Open").click()
+        expect(page.get_by_text("Still to do")).to_be_visible()
+        # payment provider
+        page.get_by_role("tab", name="Payment providers").click()
+        page.get_by_role("button", name="Stripe").click()
+        page.get_by_label("Secret key").fill(KEY)
+        page.get_by_label("Webhook signing secret").fill("whsec_x")
+        page.get_by_text("How to talk to this provider").click()
+        box = page.get_by_label("Provider description (JSON)")
+        box.fill(box.input_value().replace("https://api.stripe.com", pay.url))
+        page.get_by_role("button", name="Save").click()
+        hook = page.locator("#webhook-url").inner_text()
+        self.assertTrue(hook.startswith(f"{self.origin}/v1/billing/webhooks/"))
+        self.assertNotIn(KEY, page.content())
+        page.get_by_role("button", name="Test", exact=True).click()
+        expect(page.get_by_text("The provider accepted the credentials.")).to_be_visible()
+        shot(page, "operator-provider")
+        page.get_by_role("button", name="Turn on").click()
+        expect(page.get_by_role("cell", name="On", exact=True)).to_be_visible()
+        # plan
+        page.get_by_role("tab", name="Plans & prices").click()
+        page.get_by_role("button", name="New plan").click()
+        page.get_by_label("Code").fill("team")
+        page.get_by_label("Name", exact=True).fill("Team")
+        page.get_by_label("Currency").fill("eur")
+        page.get_by_label("Charged every").fill("month")
+        page.get_by_role("button", name="Add a price").click()
+        page.get_by_label("Price label").fill("Per person")
+        page.get_by_label("Amount shown").fill("4.50")
+        page.get_by_label("Provider's price reference").fill("price_seat")
+        page.get_by_label("Per person", exact=True).check()
+        page.get_by_label("Offer this plan").check()
+        shot(page, "operator-plan")
+        page.get_by_role("button", name="Save plan").click()
+        expect(page.get_by_text("4.50 per person / month")).to_be_visible()
+        # rules
+        page.get_by_role("tab", name="Billing rules").click()
+        page.get_by_label("Billing is switched on").check()
+        page.get_by_label("Payment provider for new").select_option(label="Stripe")
+        page.get_by_label("Trial for new companies").select_option("NO_CARD")
+        page.get_by_label("Length of the trial").fill("14")
+        page.get_by_label("Days of grace").fill("3")
+        page.get_by_label("Hours between checks").fill("24")
+        shot(page, "operator-rules")
+        page.get_by_role("button", name="Save rules").click()
+        expect(page.get_by_text("Rules saved")).to_be_visible()
+        # sign-up
+        page.get_by_role("tab", name="Sign-up").click()
+        page.get_by_label("Companies can sign themselves up").check()
+        page.get_by_label("Web address of your terms").fill("https://acme.example/terms")
+        page.get_by_role("button", name="Save").click()
+        expect(page.get_by_role("link", name="Create your own operator account")).to_be_visible()      # all that is left
+        expect(page.locator("main ul li")).to_have_count(1)
+        # the existing company is put on a trial and subscribes
+        page.get_by_role("tab", name="Companies").click()
+        page.get_by_role("cell", name="Acme").click()
+        page.get_by_label("Trial days from today").fill("5")
+        page.get_by_role("button", name="Give a trial").click()
+        expect(page.get_by_role("cell", name="Trial")).to_be_visible()
+        tenant, ada = self.t["tenant"], self.t["admins"][0]
+        page.goto(f"{self.origin}/ui/#enroll?tenant={tenant}&email=ada@acme.test&code={ada['enrollment_code']}")
+        page.get_by_label("New password").fill("correct horse battery staple")
+        page.get_by_label("Repeat password").fill("correct horse battery staple")
+        page.get_by_role("button", name="Set password").click()
+        page.get_by_role("button", name="I've added it").click()
+        page.get_by_role("button", name="Create device key").click()
+        page.get_by_role("button", name="Continue to sign-in").click()
+        page.get_by_role("button", name="Sign in with this device").click()
+        page.get_by_role("link", name="Billing").click()
+        expect(page.get_by_text("Free trial until")).to_be_visible()
+        shot(page, "billing")
+        ctx.route("https://pay.example/**", lambda r: r.fulfill(body="<h1>Payment page</h1>", content_type="text/html"))
+        page.get_by_role("button", name="Subscribe").click()
+        expect(page.get_by_role("heading", name="Payment page")).to_be_visible()
+        pay.pay("stripe", "active")
+        ts, body = str(int(time.time())), json.dumps({"type": "customer.subscription.created", "data": {"object": {"id": "sub_1"}}}).encode()
+        sig = hmac.new(b"whsec_x", ts.encode() + b"." + body, hashlib.sha256).hexdigest()
+        r = ctx.request.post(hook, data=body, headers={"Stripe-Signature": f"t={ts},v1={sig}", "Content-Type": "application/json"})
+        self.assertEqual(r.status, 200)
+        page.goto(f"{self.origin}/ui/#billing")
+        expect(page.get_by_role("button", name="Cancel subscription")).to_be_visible()
+        self.assertEqual(problems, [])
+        ctx.close()
+
+
+class ServicesOnScreen(BrowserTest):
+    def test_another_sign_in_service_name_messages_and_limits(self):
+        from ucp.core.store import system_call
+        from tests.test_services import Service
+        svc = Service()
+        svc.clock = self.c.clock
+        self.addCleanup(svc.server_close)
+        self.addCleanup(svc.shutdown)
+        self.c.call_out.allow_loopback = True
+        ctx = self.browser.new_context()
+        page = ctx.new_page()
+        problems = []
+        page.on("console", lambda m: problems.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.add_init_script("document.addEventListener('securitypolicyviolation', e => console.error('CSP violation: ' + e.violatedDirective))")
+        page.goto(f"{self.origin}/ui/#operator")
+        page.get_by_label("Your name").fill("sam")
+        page.get_by_label("Platform key").fill("pk")
+        page.get_by_role("button", name="Open").click()
+        page.get_by_role("tab", name="Sign-in services").click()
+        page.get_by_role("button", name="Another sign-in service").click()
+        expect(page.locator("#return-url")).to_have_text(f"{self.origin}/v1/auth/external/callback")
+        page.get_by_label("Name", exact=False).first.fill("Kite Login")
+        page.get_by_label("Issuer address").fill(svc.url)
+        page.get_by_label("Client ID").fill("c1")
+        page.get_by_label("Client secret").fill("shh")
+        page.get_by_text("How to talk to this provider").click()
+        box = page.get_by_label("Provider description (JSON)")
+        box.fill(box.input_value().replace('"match_verified_email": false', '"match_verified_email": true'))
+        page.get_by_role("button", name="Save").click()
+        page.get_by_role("button", name="Test", exact=True).click()
+        expect(page.get_by_text("The service was found")).to_be_visible()
+        shot(page, "operator-signin")
+        page.get_by_role("button", name="Turn on").click()
+        expect(page.get_by_role("cell", name="On", exact=True)).to_be_visible()
+        for tab in ("Identity checks", "Screening", "Monitoring"):
+            page.get_by_role("tab", name=tab).click()
+            expect(page.get_by_text("None yet")).to_be_visible()
+        page.get_by_role("tab", name="Messages").click()
+        page.get_by_role("cell", name="Password reset").first.click()
+        page.get_by_label("Subject", exact=True).fill("A new password for you")
+        shot(page, "operator-messages")
+        page.get_by_role("button", name="Save text").click()
+        expect(page.get_by_role("cell", name="A new password for you")).to_be_visible()
+        page.get_by_role("tab", name="Limits").click()
+        page.get_by_label("Company sign-ups, per network: at once").fill("7")
+        shot(page, "operator-limits")
+        page.get_by_role("button", name="Save limits").click()
+        expect(page.get_by_text("Saved").first).to_be_visible()
+        self.assertEqual(self.c.settings.get("rate-limits")["signup"]["at_once"], 7)
+        page.get_by_role("tab", name="Name & support").click()
+        page.get_by_label("Product name").fill("Kite ID")
+        page.get_by_role("button", name="Save").click()
+        # the organization allows it, and Ada signs in with it
+        sc = system_call(self.c.ctx_for(self.t["tenant"]), "t")
+        self.c.external.allow(sc, [self.c.external.available()[0]["uid"]])
+        page.get_by_role("button", name="Close").click()
+        page.goto(f"{self.origin}/ui/#login?tenant={self.t['tenant']}")
+        page.reload()
+        expect(page.get_by_text("Kite ID").first).to_be_visible()
+        shot(page, "login-other-service")
+        page.get_by_role("button", name="Continue with Kite Login").click()
+        expect(page.get_by_role("heading", name="Account")).to_be_visible()
+        expect(page.get_by_role("cell", name="Kite Login")).to_be_visible()
+        self.assertNotIn("code=", page.url)
+        page.get_by_role("button", name="Sign out").click()
+        svc.user = {"sub": "zz", "email": "stranger@else.test", "email_verified": True}
+        page.get_by_role("button", name="Continue with Kite Login").click()
+        expect(page.get_by_role("alert")).to_contain_text("there is no account here")
+        self.assertEqual(problems, [])
+        ctx.close()
+
+
+class AccountsInBrowser(BrowserTest):
+    """Operator accounts, administrators, the organization's address and a new email address, as people use them."""
+
+    def setUp(self):
+        self.clock_problems = []
+        self.ctx = self.browser.new_context()
+        self.addCleanup(self.ctx.close)
+
+    def page(self):
+        page = self.ctx.new_page()
+        page.on("console", lambda m: self.clock_problems.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+        page.add_init_script("document.addEventListener('securitypolicyviolation', e => console.error('CSP violation: ' + e.violatedDirective))")
+        page.on("pageerror", lambda e: self.clock_problems.append(str(e)))
+        return page
+
+    def tearDown(self):
+        self.assertEqual(self.clock_problems, [])
+
+    def totp(self, secret, used):
+        """A code this account has not used yet."""
+        while True:
+            code = factors.totp_at(base64.b32decode(secret + "=" * (-len(secret) % 8)), factors.totp_step(time.time_ns()))
+            if code not in used:
+                used.append(code)
+                return code
+            time.sleep(1)
+
+    def test_operator_accounts(self):
+        self.c.mail.fallback, was = NoMessageChannel(), self.c.mail.fallback          # before email is set up the link is shown
+        self.addCleanup(setattr, self.c.mail, "fallback", was)
+        page = self.page()
+        page.goto(f"{self.origin}/ui/#operator")
+        page.get_by_label("Your name").fill("sam")
+        page.get_by_label("Platform key").fill("pk")
+        page.get_by_role("button", name="Open").click()
+        page.get_by_role("tab", name="Operators").click()
+        expect(page.get_by_text("None yet: everybody uses the platform key.")).to_be_visible()
+        page.get_by_label("Name", exact=True).fill("Ann Owner")
+        page.get_by_label("Email", exact=True).fill("ann@ops.test")
+        page.get_by_role("button", name="Invite").click()
+        link = page.locator("#operator-link").inner_text()
+        # Ann, in her own browser
+        ann = self.page()
+        ann.goto(link)
+        ann.get_by_label("New password").fill("violet harbor lantern")
+        ann.get_by_label("Repeat password").fill("violet harbor lantern")
+        ann.get_by_role("button", name="Continue").click()
+        secret, used = ann.locator("#totp-secret").inner_text(), []
+        self.assertNotIn("code=", ann.url)
+        ann.get_by_role("button", name="I've added it").click()
+        expect(ann.get_by_label("Email")).to_have_value("ann@ops.test")
+        ann.get_by_label("Password").fill("violet harbor lantern")
+        ann.get_by_label("Authenticator code").fill(self.totp(secret, used))
+        ann.get_by_role("button", name="Sign in").click()
+        ann.get_by_role("tab", name="Operators").click()
+        shot(ann, "operator-accounts")
+        ann.get_by_role("button", name="Switch the key off").click()
+        ann.get_by_role("button", name="Switch it off").click()
+        expect(ann.get_by_text("Switched off")).to_be_visible()
+        # clean-up periods and browser access
+        ann.get_by_role("tab", name="Data clean-up").click()
+        ann.get_by_label("Finished sign-ins").fill("3")
+        ann.get_by_role("button", name="Save").click()
+        expect(ann.get_by_text("sign_in_days must be a whole number from 8")).to_be_visible()
+        ann.get_by_label("Finished sign-ins").fill("14")
+        ann.get_by_role("button", name="Save").click()
+        expect(ann.get_by_text("Saved")).to_be_visible()
+        self.assertEqual(self.c.retention.settings()["sign_in_days"], 14)
+        ann.get_by_role("tab", name="Browser access").click()
+        ann.get_by_label("Websites").fill("https://portal.example.com")
+        ann.get_by_role("button", name="Save").click()
+        expect(ann.get_by_text("Saved")).to_be_visible()
+        # the page that still holds the key can do nothing any more
+        page.get_by_role("tab", name="Name & support").click()
+        page.get_by_role("button", name="Save").click()
+        expect(page.get_by_text("the platform key is switched off")).to_be_visible()
+        ann.get_by_role("button", name="Sign out").click()
+        expect(ann.get_by_role("heading", name="Sign in")).to_be_visible()
+        self.c.settings.put(self.c.tenancy.operator_call(PLATFORM, "test"), "operator-access", {"key": True})
+
+    def admin(self, i):
+        """Sets one of the two administrators up with a device key in this browser."""
+        a, page = self.t["admins"][i], self.ctx.new_page()
+        page.close()
+        ctx = self.browser.new_context()
+        self.addCleanup(ctx.close)
+        self.ctx, old = ctx, self.ctx
+        page = self.page()
+        self.ctx = old
+        page.goto(f"{self.origin}/ui/#enroll")
+        page.get_by_label("Organization", exact=True).fill("acme")                  # the address, not the ID
+        page.get_by_label("Work email").fill(a["email"])
+        page.get_by_label("Enrollment code").fill(a["enrollment_code"])
+        page.get_by_label("New password").fill("correct horse battery staple")
+        page.get_by_label("Repeat password").fill("correct horse battery staple")
+        page.get_by_role("button", name="Set password").click()
+        page.get_by_role("button", name="I've added it").click()
+        page.get_by_role("button", name="Create device key").click()
+        page.get_by_role("button", name="Continue to sign-in").click()
+        expect(page.get_by_label("Organization", exact=True)).to_have_value("acme")
+        page.get_by_role("button", name="Sign in with this device").click()
+        expect(page.get_by_role("heading", name="Account")).to_be_visible()
+        return page
+
+    def test_administrators_and_address(self):
+        ada, bo = self.admin(0), self.admin(1)
+        status, _ = Api(self.c).handle("POST", "/v1/hr/events", {"X-Tenant": self.t["tenant"], "Authorization": "Client {client_id}:{client_secret}".format(**self.t["clients"]["hr"])},
+                                       json.dumps({"type": "JOINER", "employee_no": "E1", "email": "cy@acme.test", "display_name": "Cy Colleague", "department": "Ops"}).encode())
+        self.assertEqual(status, 200)
+        ada.get_by_role("link", name="Administrators").click()
+        ada.get_by_label("Their work email").fill("cy@acme.test")
+        ada.get_by_label("Reason").fill("covers for Bo")
+        ada.get_by_role("button", name="Ask for approval").click()
+        expect(ada.get_by_text("Make Cy Colleague an administrator")).to_be_visible()
+        expect(ada.get_by_role("button", name="Approve", exact=True)).to_have_count(0)            # not one's own request
+        bo.get_by_role("link", name="Administrators").click()
+        bo.get_by_role("button", name="Approve", exact=True).click()
+        expect(bo.get_by_role("cell", name="Cy Colleague", exact=True)).to_be_visible()
+        shot(bo, "administrators")
+        bo.get_by_label("Address").fill("acme-group")
+        bo.get_by_role("button", name="Save address").click()
+        expect(bo.locator("#org-link")).to_contain_text("org=acme-group")
+        link = bo.locator("#org-link").inner_text()
+        # Bo is removed: asked with a reason, decided by someone else
+        ada.reload()
+        ada.get_by_role("row", name="Bo Admin").get_by_role("button", name="Remove").click()
+        ada.get_by_role("dialog").get_by_label("Reason").fill("moved to another team")
+        ada.get_by_role("dialog").get_by_role("button", name="Continue").click()
+        expect(ada.get_by_text("Bo Admin stops being an administrator")).to_be_visible()
+        # the new address opens the sign-in page; an unknown one says so; the mail lists the organizations
+        visitor = self.page()
+        visitor.goto(link)
+        expect(visitor.get_by_label("Organization", exact=True)).to_have_value("acme-group")
+        visitor.get_by_label("Organization", exact=True).fill("no-such-place")
+        visitor.get_by_label("Email").fill("ada@acme.test")
+        visitor.get_by_label("Password").fill("x")
+        visitor.get_by_role("button", name="Sign in", exact=True).click()
+        expect(visitor.get_by_text("there is no organization with this address")).to_be_visible()
+        visitor.get_by_role("link", name="Find my organization").click()
+        expect(visitor.get_by_role("heading", name="Find your organization")).to_be_visible()
+        visitor.get_by_label("Email").fill("ada@acme.test")
+        visitor.get_by_role("button", name="Send me the list").click()
+        expect(visitor.get_by_role("heading", name="Check your email")).to_be_visible()
+        self.assertIn("org=acme-group", self.c.channel.last_to("ada@acme.test")["body"])
+
+    def test_new_email_address(self):
+        sc = system_call(self.c.ctx_for(self.t["tenant"]), "test")
+        self.c.registration.configure(sc, enabled=True)
+        api, head = Api(self.c), {"X-Tenant": self.t["tenant"]}
+        _, r = api.handle("POST", "/v1/registrations", head, json.dumps({"email": "eve@mail.test", "password": "violet harbor lantern", "display_name": "Eve"}).encode())
+        code = lambda to: re.search(r"\b(\d{6})\b", self.c.channel.last_to(to)["body"]).group(1)      # noqa: E731
+        api.handle("POST", f"/v1/registrations/{r['registration']}/verify", head, json.dumps({"code": code("eve@mail.test")}).encode())
+        page = self.page()
+        page.goto(f"{self.origin}/ui/#login?tenant={self.t['tenant']}")
+        page.get_by_label("Email").fill("eve@mail.test")
+        page.get_by_label("Password").fill("violet harbor lantern")
+        page.get_by_role("button", name="Sign in", exact=True).click()
+        page.get_by_role("button", name="Change email address").click()
+        page.get_by_label("New email").fill("eve@new.test")
+        page.get_by_label("Your password").fill("violet harbor lantern")
+        page.get_by_role("button", name="Send a code").click()
+        expect(page.get_by_label("Code from the new address")).to_be_visible()
+        page.get_by_label("Code from the new address").fill(code("eve@new.test"))
+        page.get_by_role("button", name="Change my email").click()
+        expect(page.get_by_text("Your email address was changed")).to_be_visible()
+        self.assertEqual(self.c.identity.get(sc, self.c.identity.resolve(sc, "EMAIL", "eve@new.test"))["display_name"], "Eve")
+
+
 class PasskeysInBrowser(BrowserTest):
     """Passkeys made by Chrome itself (its CDP virtual authenticator: CTAP2, resident key, user verification): enrollment,
     passwordless sign-in without a username, and step-up for administration. WebAuthn needs a domain RP ID, so the
@@ -327,7 +826,7 @@ class PasskeysInBrowser(BrowserTest):
             "protocol": "ctap2", "transport": "internal", "hasResidentKey": True, "hasUserVerification": True, "isUserVerified": True,
             "automaticPresenceSimulation": True}})["authenticatorId"]
         page.goto(f"{self.origin}/ui/#enroll")
-        page.get_by_label("Organization ID").fill(tenant)
+        page.get_by_label("Organization", exact=True).fill(tenant)
         page.get_by_label("Work email").fill("bo@acme.test")
         page.get_by_label("Enrollment code").fill(bo["enrollment_code"])
         page.get_by_label("New password").fill("another long passphrase")

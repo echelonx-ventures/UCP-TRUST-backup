@@ -143,6 +143,25 @@ class MemoryAggregateStore(AggregateStore):
             k = (ctx.tenant, ctx.sovereign)
             self._outbox[k] = [e for e in self._outbox.get(k, []) if e["id"] not in ids]
 
+    def prune_versions(self, ctx, before_ns, limit=5000):
+        n = 0
+        with self._lock:
+            for k, hist in self._docs.items():
+                while k[:2] == (ctx.tenant, ctx.sovereign) and n < limit and len(hist) > 1 and hist[1]["tx_ns"] <= before_ns:
+                    hist.pop(0)
+                    n += 1
+        return n
+
+    def purge(self, ctx, kind, before_ns, limit=5000):
+        with self._lock:
+            old = [k for k, h in self._docs.items() if k[:2] == (ctx.tenant, ctx.sovereign) and h[-1]["tx_ns"] < before_ns
+                   and (h[-1]["deleted"] if kind is None else k[2] == kind)][:limit]
+            for k in old:
+                h = self._docs.pop(k)[-1]
+                if not h["deleted"]:
+                    self._unindex(ctx, k[2], k[3], h["doc"])
+        return len(old)
+
     def placement(self, ctx):
         return self._placements[ctx.sovereign]
 
@@ -166,7 +185,7 @@ class MemoryLedgerStore(LedgerStore):
         with self._lock:
             recs = self._segs.setdefault(self._k(ctx, segment), [])
             head = recs[-1].record_hash if recs else GENESIS
-            if expected_prev_hash != head:
+            if expected_prev_hash is not None and expected_prev_hash != head:
                 raise Conflict("expected_prev_hash does not match head")
             h = hashlib.sha256(head + data).digest()
             rec = LedgerRecord(len(recs), bytes(data), head, h)

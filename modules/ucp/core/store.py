@@ -53,6 +53,11 @@ class Repository:
         self.clock = clock
         self.on_write = on_write          # fn(call) after every committed write (e.g. bump a cache generation)
 
+    def also_on_write(self, fn) -> None:
+        """Adds a hook without replacing the one the repository already has."""
+        first = self.on_write
+        self.on_write = fn if first is None else lambda call: (first(call), fn(call))
+
     def _written(self, call: Call) -> None:
         if self.on_write is not None:
             self.on_write(call)

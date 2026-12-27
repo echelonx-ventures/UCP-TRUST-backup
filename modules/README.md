@@ -42,10 +42,10 @@ python3 -m unittest discover -s tests
 UCP_PROFILE=sqlite UCP_DATA_DIR=/tmp/ucp python3 -m unittest tests.test_workforce_e2e
 cd ..
 
-# server
+# server (Python 3.10 or newer; keep both keys: ./data cannot be read with another master key)
 export UCP_PLATFORM_KEY=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')
 export UCP_MASTER_KEY=$(python3 -c 'import secrets;print(secrets.token_hex(32))')   # keep it outside ./data
-python3 modules/serve.py --profile sqlite --data ./data --port 8080
+python3 modules/serve.py --profile sqlite --data ./data --port 8080 --jobs-interval 60
 ```
 
 Create a tenant (returns admin enrollment codes and machine-client secrets once):
@@ -55,8 +55,86 @@ curl -s -X POST localhost:8080/v1/platform/tenants -H "X-Platform-Key: $UCP_PLAT
   -d '{"name":"Acme","sovereign":"eu","admins":[{"email":"ada@acme.test","display_name":"Ada"},{"email":"bo@acme.test","display_name":"Bo"}]}'
 ```
 
+## Operator console
+
+Open `/ui/#operator` on your server. The first time, enter your name and the platform key (`UCP_PLATFORM_KEY`), then create your own
+account under *Operators*, sign in with it and switch the key off. If every owner is ever locked out, start the server once with
+`UCP_PLATFORM_KEY_RECOVERY=1`. While the key is off, the `X-Platform-Key` examples below do not work either. Everything commercial is set there;
+nothing about it is in the code or in files:
+
+| Tab | What you set |
+|---|---|
+| Companies | See, suspend and resume companies; give one a trial, or bill it outside the platform |
+| Payment providers | Add Stripe, Razorpay, Paddle or another provider, enter its keys, test them, turn it on. Copy the webhook address shown there to the provider |
+| Plans & prices | Names, prices, currency, period, per-person or flat, limits on people, free plans |
+| Billing rules | Trial, days of grace, reminders, when access stops, and what an unpaid company can no longer do |
+| Email | Your email service (SMTP) with a test message |
+| Sign-up | Let companies create their own organization, and the address of your terms |
+| Sign-in services | Google, Microsoft or any OpenID Connect service. Each organization then allows it under *Sign-in options* |
+| Identity checks | The service that checks ID documents (Stripe Identity, or describe another). Until one is on, checks are refused |
+| Screening | The service that searches sanctions lists (OpenSanctions, or describe another). Until one is on, screening is refused |
+| Monitoring | Where security events are sent (SIEM), and from which severity |
+| Name & support | The product name and support link people see |
+| Messages | Every email the platform sends, in any language |
+| Limits | How many requests are accepted |
+| Data clean-up | How long finished sign-ins, earlier versions, events, key-use logs and evidence details are kept |
+| Browser access | Websites whose pages may call the API directly |
+| Operators | The people who run the platform: owner, manager or viewer, each with an authenticator app |
+
+Keys are encrypted with the server's key module and are never shown again. Changing a service's address deletes its keys.
+
+A sign-in through another service counts as one factor, like a password. Google vouches for email addresses, so people are matched
+by their verified address. Microsoft does not: each person signs in another way once and connects the account on the Account page.
+
+**Another payment provider** needs no code: choose "Another provider" and describe its API as data (addresses, the fields of the
+checkout request, where the subscription's state is in its answers, and how it signs webhooks). It works for providers with an https
+API, a payment page they host, subscriptions, and webhooks signed with HMAC. The three templates show how, and can be edited the same way.
+
+The server checks every subscription with the provider itself: a webhook only tells it to look. Run the scheduled jobs, or trial
+reminders, people counts and lost webhooks are not handled.
+
+Email and sign-up can also be set with `UCP_SMTP_HOST`, `UCP_SMTP_FROM`, `UCP_SMTP_USERNAME`, `UCP_SMTP_PASSWORD`, `UCP_SMTP_SECURITY`
+(`starttls` or `tls`), `UCP_SIGNUP` and `UCP_SIGNUP_TERMS_URL`; what is set on screen wins. `serve.py --send-test-email you@example.com`
+tests the environment's settings.
+
+Rescue a tenant whose root administrators are all locked out. The new code goes to that administrator's verified email, so check
+who is asking first:
+
+```
+curl -s -X POST localhost:8080/v1/platform/tenants/<tenant>/sign-in-reset -H "X-Platform-Key: $UCP_PLATFORM_KEY" \
+  -d '{"operator":"your-name","email":"ada@acme.test","reason":"how you confirmed it is them"}'
+```
+
+Everyone else is reset by the tenant's own administrators, on the People page of the console.
+
+Decide a tenant's request for a higher isolation tier (its own administrators can ask, only the operator can grant):
+
+```
+curl -s localhost:8080/v1/platform/tenants/<tenant>/isolation/changes -H "X-Platform-Key: $UCP_PLATFORM_KEY"
+curl -s -X POST localhost:8080/v1/platform/tenants/<tenant>/isolation/changes/<change>/approve -H "X-Platform-Key: $UCP_PLATFORM_KEY" \
+  -d '{"operator":"your-name"}'          # or /reject with a "reason"
+```
+
 `tests/test_workforce_e2e.py` is the best guide to the API: it walks through setup, joiners, sign-in, access requests,
 step-up, policies, SoD, delegation, movers, leavers, lockout and evidence verification.
+
+## Upgrades, threads and clean-up
+
+- **Database upgrades.** A new release upgrades the PostgreSQL or MySQL database when it starts. To decide the moment yourself, set
+  `UCP_AUTO_MIGRATE=off` and run `serve.py --migrate` before starting the new release. The previous release goes on working on the
+  upgraded database unless a step is marked `breaking`. To change a table, append a `Step` to the provider's list; never edit one.
+- **Threads and connections.** Each process works on `UCP_WORKER_THREADS` requests at once (16) and uses at most one database connection
+  per thread, plus a few for background work. Keep the total over all processes below your database's limit.
+- **Clean-up** is one of the scheduled jobs and runs once a day per company. It skips earlier versions and evidence details of a
+  company with an active legal hold. Deleted data cannot be brought back.
+
+## Accounts
+
+- **Sign-in address.** Each organization gets one from its name (`acme`) and can change it under *Administrators*. Earlier ones stay reserved for it.
+- **Administrators** are added and removed there as well, always by two people. At least two remain.
+- **Email address.** Customers change their own on the Account page. For staff, two administrators do it with a sign-in reset; for a root
+  administrator the operator can, with `new_email` in the call above.
+- **Tokens for applications** are signed with RS256 unless you choose EdDSA when registering one (`token_alg`). Existing applications keep EdDSA.
 
 ## Not production-ready yet
 
@@ -300,7 +378,7 @@ platform on them, with no change to domain code:
 | Rate limiter | Redis (Lua) | MySQL (row-locked buckets) |
 | Compute runtime | — | Docker Engine (`adapters/infrastructure/docker`): signed artifacts only, sovereign placement, attestation measures the artifact inside the running container |
 
-`conformance/infrastructure/run.py alt` runs the same CT suites as every other provider set (49 checks). The end-to-end
+`conformance/infrastructure/run.py alt` runs the same CT suites as every other provider set (52 checks). The end-to-end
 suites run on the `alt` profile too. Upgrading a tenant created by an earlier version registers the platform actions it
 lacks the first time its policy bundle is built (`Container.ensure_platform_actions`).
 

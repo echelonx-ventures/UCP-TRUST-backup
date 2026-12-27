@@ -81,6 +81,15 @@ class AggregateStore(abc.ABC):
     @abc.abstractmethod
     def ack_outbox(self, ctx: Ctx, entry_ids: list[str]) -> None: ...
 
+    def prune_versions(self, ctx: Ctx, before_ns: int, limit: int = 5000) -> int:
+        """Removes up to `limit` superseded versions that no load_as_of at or after `before_ns` could return. Optional."""
+        return 0
+
+    def purge(self, ctx: Ctx, kind: str | None, before_ns: int, limit: int = 5000) -> int:
+        """Removes up to `limit` documents of a kind last written before `before_ns`, with their history and without a
+        tombstone; with kind None, documents of any kind that were deleted before then. Optional."""
+        return 0
+
     @abc.abstractmethod
     def placement(self, ctx: Ctx) -> str:
         """Reports the storage location used for this tenant and sovereign domain."""
@@ -104,7 +113,9 @@ class LedgerRecord:
 
 class LedgerStore(abc.ABC):
     @abc.abstractmethod
-    def append(self, ctx: Ctx, segment: str, data: bytes, expected_prev_hash: bytes) -> tuple[int, bytes]: ...
+    def append(self, ctx: Ctx, segment: str, data: bytes, expected_prev_hash: bytes | None) -> tuple[int, bytes]:
+        """Compare-and-append: Conflict unless the head is `expected_prev_hash`. With None the record goes after whatever the
+        head is at that moment, atomically, so concurrent writers queue instead of failing."""
 
     @abc.abstractmethod
     def read(self, ctx: Ctx, segment: str, from_position: int = 0, limit: int = 1000) -> list[LedgerRecord]: ...
@@ -171,6 +182,11 @@ class EventStream(abc.ABC):
     @abc.abstractmethod
     def failover(self, ctx: Ctx, stream: str) -> None:
         """Simulates loss of the primary replica; acknowledged publishes must survive."""
+
+    def trim(self, ctx: Ctx, stream: str, keep: int) -> int:
+        """Removes the oldest records of each partition beyond the newest `keep` (at least 1), whether or not every group has
+        read them. Offsets do not change. Republishing a trimmed event_id may append it again. Optional."""
+        return 0
 
 
 # ---- §25.4 Search Index ----------------------------------------------------------------
@@ -246,6 +262,10 @@ class WorkflowEngine(abc.ABC):
 
 # ---- §25.7.1 Key Manager ------------------------------------------------------------------
 class KeyManager(abc.ABC):
+    def prune_audit(self, before_ns: int) -> int:
+        """Removes entries of the key-use log written before `before_ns`. Optional."""
+        return 0
+
     AEAD_PREFERENCE = ("CHACHA20-POLY1305", "AES-256-GCM")
 
     @abc.abstractmethod

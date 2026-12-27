@@ -44,7 +44,12 @@ class ProductionRoutes:
         r("GET", r"/v1/tenant/isolation", self.tier_get, auth="session")
         r("POST", r"/v1/tenant/isolation/changes", self.tier_propose, auth="session")
         r("GET", r"/v1/tenant/isolation/changes", self.tier_pending, auth="session")
-        r("POST", r"/v1/tenant/isolation/changes/(?P<uid>[^/]+)/(?P<op>approve|reject|rekey)", self.tier_op, auth="session")
+        r("POST", r"/v1/tenant/isolation/changes/(?P<uid>[^/]+)/reject", self.tier_reject, auth="session")
+        r("GET", r"/v1/platform/tenants", self.op_tenants, auth="platform")
+        r("POST", r"/v1/platform/tenants/(?P<tenant>[^/]+)/(?P<op>suspend|resume)", self.op_tenant_state, auth="platform")
+        r("GET", r"/v1/platform/tenants/(?P<tenant>[^/]+)/isolation/changes", self.op_tier_pending, auth="platform")
+        r("POST", r"/v1/platform/tenants/(?P<tenant>[^/]+)/isolation/changes/(?P<uid>[^/]+)/(?P<op>approve|reject|rekey)", self.op_tier_decide,
+          auth="platform")
         # SIEM export
         r("GET", r"/v1/siem/stats", self.siem_stats, auth="session")
         r("POST", r"/v1/siem/flush", self.siem_flush, auth="session")
@@ -198,17 +203,35 @@ class ProductionRoutes:
         self._authz(req, "ucp:tenant.isolation")
         return 200, {"changes": self.c.tenancy.pending_tier_changes(req.call)}
 
-    def tier_op(self, req):
-        uid, op = req.params["uid"], req.params["op"]
-        if op == "approve":
-            self._authz(req, "ucp:tenant.isolation")
-            return 200, self.c.tenancy.approve_tier(req.call, uid)
-        if op == "rekey":
-            self._authz(req, "ucp:tenant.isolation")
-            return 200, self.c.tenancy.complete_rekey(req.call, uid)
+    def tier_reject(self, req):
         (reason,) = req.text("reason")
         self._authz(req, "ucp:tenant.isolation")
-        return 200, self.c.tenancy.reject_tier(req.call, uid, reason)
+        return 200, self.c.tenancy.reject_tier(req.call, req.params["uid"], reason)
+
+    # The operator's side: a tier is what a tenant pays for, so its own administrators can ask for one but not grant it.
+    def _operator(self, req, name: str):
+        req.ctx = self.c.ctx_for(req.params["tenant"], even_suspended=True)
+        return self.c.tenancy.operator_call(req.ctx, name)
+
+    def op_tier_pending(self, req):
+        return 200, {"changes": self.c.tenancy.pending_tier_changes(self._operator(req, "listing"))}
+
+    def op_tier_decide(self, req):
+        (operator,) = req.text("operator")
+        call, uid, op = self._operator(req, operator), req.params["uid"], req.params["op"]
+        if op == "approve":
+            return 200, self.c.tenancy.approve_tier(call, uid)
+        if op == "rekey":
+            return 200, self.c.tenancy.complete_rekey(call, uid)
+        (reason,) = req.text("reason")
+        return 200, self.c.tenancy.reject_tier(call, uid, reason)
+
+    def op_tenants(self, req):
+        return 200, {"tenants": self.c.tenancy.overview()}
+
+    def op_tenant_state(self, req):
+        operator, reason = req.text("operator", "reason")
+        return 200, self.c.tenancy.set_suspended(self._operator(req, operator), req.params["op"] == "suspend", reason)
 
     # ---- SIEM ----------------------------------------------------------------------------------------------------------------------
     def siem_stats(self, req):

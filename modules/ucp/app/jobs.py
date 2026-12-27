@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 
+from ucp_contracts import Ctx
+
 from ..core.store import Generation, system_call
 
 log = logging.getLogger("ucp.jobs")
@@ -26,7 +28,13 @@ JOBS = {
     "breach.overdue_notifications": lambda c, call: len(c.breaches.overdue(call)),
     "siem.export": lambda c, call: c.siem.flush(call.ctx),
     "evidence.seal": lambda c, call: c.evidence.seal(call.ctx, c.tenant_keys(call.ctx)["evidence"])["up_to"],
+    "directory.emails": lambda c, call: c.directory.build(call),
+    "retention.clean_up": lambda c, call: c.retention.run_if_due(call.ctx),
 }
+
+
+PLATFORM_JOBS = {"directory.addresses": lambda c: c.directory.assign_missing(), "signups.purge": lambda c: c.signups.purge(), "billing.daily": lambda c: c.billing.daily(),
+                 "retention.platform": lambda c: [c.retention.run_if_due(Ctx("platform", s)) for s in ("eu", "us", "in")]}
 
 
 def _reindex_if_needed(c, call) -> int:
@@ -45,6 +53,16 @@ def _reindex_if_needed(c, call) -> int:
 def run_once(c, only: list[str] | None = None) -> dict:
     runs = c.metrics.counter("ucp_job_runs_total", "Scheduled job runs by job and result", ("job", "result"))
     report = {}
+    for name, fn in PLATFORM_JOBS.items():
+        if only and name not in only:
+            continue
+        try:
+            fn(c)
+            runs.inc(job=name, result="ok")
+        except Exception as e:  # noqa: BLE001
+            runs.inc(job=name, result="error")
+            log.warning("job %s failed: %s", name, e)
+            report.setdefault("platform", {})[name] = f"error: {type(e).__name__}"
     for sov in ("eu", "us", "in"):
         for t in c.tenancy.list_tenants(sov):
             ctx = c.ctx_for(t["tenant"])

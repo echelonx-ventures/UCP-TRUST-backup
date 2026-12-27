@@ -14,19 +14,19 @@ import time
 
 from . import paths  # noqa: F401  (side effect: import paths)
 
-from ucp_contracts import Conflict, Ctx
+from ucp_contracts import Conflict, ContractError, Ctx
 from ucp_memory.messaging import MemoryEventStream
 from ucp_memory.search_graph import MemoryGraphStore
 from ucp_memory.security_compute import MemoryKeyManager
 from ucp_memory.storage import MemoryAggregateStore, MemoryLedgerStore
 from ucp_memory.workflow import MemoryWorkflowEngine
-from ucp_memory.integrations import MemoryMessageChannel, ReferenceIdentityVerifier, ReferenceScreeningList
+from ucp_memory.integrations import MemoryMessageChannel, NoMessageChannel, ReferenceIdentityVerifier, ReferenceScreeningList
 
 from ..authentication.service import AuthenticationService
 from ..authority.service import AuthorityService
-from ..core.errors import AlreadyExists, AuthzDeferred, AuthzDenied, GuardFailed, InvalidRequest, NotFound, StepUpRequired
-from ..core.store import Call, system_call
-from ..core.util import SystemClock
+from ..core.errors import AlreadyExists, AuthzDeferred, AuthzDenied, DomainError, Forbidden, GuardFailed, InvalidRequest, NotFound, StepUpRequired
+from ..core.store import Call, Generation, system_call
+from ..core.util import DAY, SystemClock
 from ..decision.service import DecisionService
 from ..entitlements.service import EntitlementService
 from ..evidence.service import EvidenceService
@@ -36,6 +36,7 @@ from ..fraud.service import FraudService
 from ..core.telemetry import Metrics, Tracer
 from ..jurisdiction.service import JurisdictionService
 from ..assurance.fairness import FairnessService
+from ..authentication.recovery import RecoveryService
 from ..authentication.webauthn import WebAuthnService
 from ..continuity.service import ContinuityService
 from ..forensics.service import ForensicsService
@@ -61,6 +62,7 @@ from ..policy.service import PolicyService
 from ..relationships.service import RelationshipService
 from ..risk.service import RiskService
 from ..tenancy.service import TenancyService
+from ..tenancy.signup import SignupService
 from ..trust.service import TrustService
 from ..privileged.service import PrivilegedAccessService
 from ..compliance.service import ComplianceService
@@ -75,6 +77,18 @@ from ..decision.cache import DecisionCache
 from ..models.service import ModelService
 from ..ops.siem import SecurityEventExporter
 from ..privacy.tokenization import TokenizationService
+from ..billing.service import BillingService
+from ..ops.platform_settings import PlatformSettings
+from ..authentication.email_change import EmailChangeService
+from ..governance.administrators import AdministratorService
+from ..ops.operators import OperatorService
+from ..tenancy.directory import OrganizationDirectory
+from ..ops.retention import RetentionService
+from ..authentication import external as external_sign_in
+from ..billing import engine as provider_engine
+from ..ops import platform_texts
+from ..proofing import external as external_checks
+from .channel import ConfiguredChannel, ConfiguredSink, sink, smtp
 from .relay import OutboxRelay
 
 VERSION = "0.9.0"
@@ -83,6 +97,9 @@ RATE_LIMITS = {
     "ip_auth": (5.0, 100),       # sign-in, enrollment, registration and token endpoints, per client address (offices share NATs)
     "user_auth": (0.2, 10),      # password sign-in per username: lockout acts first; this bounds attempts across lockouts
     "ip_anon": (10.0, 200),      # other unauthenticated requests, per client address
+    "signup": (5 / 3600, 5),          # company sign-ups, per client address
+    "signup_mail": (3 / 3600, 3),     # confirmation mails to one address, whoever asks
+    "signup_create": (50 / 3600, 50),   # tenants created by sign-up on the whole platform: each generates its own keys
     "principal": (20.0, 200),    # signed-in people and agents
     "client": (500.0, 2000),     # machine clients: decision points, controllers, integrations
     "tenant": (2000.0, 10000),   # everything a tenant sends
@@ -115,13 +132,33 @@ ADMIN_ACTIONS = [
     ("ucp:household.manage", "HIGH"), ("ucp:policy.simulate", "MEDIUM"), ("ucp:decision.query", "MEDIUM"), ("ucp:review.manage", "HIGH"),
     ("ucp:model.manage", "HIGH"), ("ucp:model.invoke", "MEDIUM"), ("ucp:breach.manage", "CRITICAL"), ("ucp:breach.read", "MEDIUM"),
     ("ucp:breach.report", "HIGH"), ("ucp:token.tokenize", "MEDIUM"), ("ucp:token.detokenize", "HIGH"), ("ucp:token.manage", "HIGH"),
-    ("ucp:tenant.isolation", "CRITICAL"), ("ucp:siem.read", "MEDIUM"),
+    ("ucp:tenant.isolation", "CRITICAL"), ("ucp:sign_in.reset", "HIGH"), ("ucp:person.manage", "HIGH"), ("ucp:billing.manage", "HIGH"), ("ucp:siem.read", "MEDIUM"),
+    ("ucp:administrator.manage", "CRITICAL"), ("ucp:organization.manage", "HIGH"),
 ]
 def _require_env(name: str) -> str:
     v = os.environ.get(name)
     if not v:
         raise ValueError(f"the production profile needs {name} (see scripts/devinfra.py for a local setup)")
     return v
+
+
+def message_channel_from_env():
+    """The channel a server process sends messages through until the operator configures one on screen (app/channel.py).
+    Without either, every send fails loudly."""
+    if os.environ.get("UCP_SMTP_HOST"):
+        from ucp_smtp import SmtpMessageChannel
+        return SmtpMessageChannel.from_env()
+    return NoMessageChannel()
+
+
+def signup_from_env() -> tuple[bool, str]:
+    """Company self sign-up is off unless asked for, and cannot be opened without terms for people to accept."""
+    flag, terms = os.environ.get("UCP_SIGNUP") or "off", os.environ.get("UCP_SIGNUP_TERMS_URL") or ""
+    if flag not in ("on", "off"):
+        raise ValueError("UCP_SIGNUP must be on or off")
+    if flag == "on" and not terms.startswith("https://"):
+        raise ValueError("UCP_SIGNUP=on needs UCP_SIGNUP_TERMS_URL, the https address of the terms people accept when they sign up")
+    return flag == "on", terms
 
 
 def _master_key_from_env() -> bytes:
@@ -142,7 +179,7 @@ SELF_ACTIONS = ["ucp:self.read", "ucp:self.manage", "ucp:visit.create", "ucp:acc
 class Container:
     def __init__(self, profile: str = "memory", data_dir: str | None = None, clock=None,
                  rp_origin: str = "https://id.example.test", platform_key: str | None = None, master_key: bytes | None = None,
-                 channel=None, identity_verifier=None, screening_lists=None, span_exporter=None):
+                 channel=None, identity_verifier=None, screening_lists=None, span_exporter=None, reference_checks: bool = True):
         self.clock = clock or SystemClock()
         # telemetry: Prometheus metrics, W3C trace context, OTLP export when UCP_OTLP_ENDPOINT is set
         self.metrics = Metrics()
@@ -195,16 +232,17 @@ class Container:
             cfg = {k: _require_env(k) for k in ("UCP_PG_DSN", "UCP_REDIS_URL", "UCP_PKCS11_MODULE", "UCP_PKCS11_TOKEN", "UCP_PKCS11_PIN")}
             dsn, schema = cfg["UCP_PG_DSN"], os.environ.get("UCP_PG_SCHEMA", "ucp")
             self.aggregates = PostgresAggregateStore(dsn, schema, clock=self.clock.now)
-            self.ledger = PostgresLedgerStore(dsn, schema)
-            self.graph = PostgresGraphStore(dsn, schema)
+            pg = self.aggregates.pg                     # one connection per thread for all stores
+            self.ledger = PostgresLedgerStore(dsn, schema, share=pg)
+            self.graph = PostgresGraphStore(dsn, schema, share=pg)
             self.stream = RedisEventStream(cfg["UCP_REDIS_URL"], prefix=schema, replicas=int(os.environ.get("UCP_REDIS_REPLICAS", "0")))
             self.kms = Pkcs11KeyManager(cfg["UCP_PKCS11_MODULE"], cfg["UCP_PKCS11_TOKEN"], cfg["UCP_PKCS11_PIN"], catalog=dsn,
-                                        catalog_schema=schema + "_kms")
-            workflow_factory = lambda acts: PostgresWorkflowEngine(dsn, acts, schema)  # noqa: E731
+                                        catalog_schema=schema + "_kms", share=pg)
+            workflow_factory = lambda acts: PostgresWorkflowEngine(dsn, acts, schema, share=pg)  # noqa: E731
             from ucp_redis.ratelimit import RedisRateLimiter
             self.rate_limiter = RedisRateLimiter(cfg["UCP_REDIS_URL"], prefix=schema)
             from ucp_postgres.providers import PostgresSearchIndex
-            self.search_index = PostgresSearchIndex(dsn, schema)
+            self.search_index = PostgresSearchIndex(dsn, schema, share=pg)
         elif profile == "alt":
             # Second-vendor providers for every contract (R-1): MySQL (aggregates, ledger, graph, workflows, search, rate
             # limits), NATS JetStream (events) and OpenBao Transit (keys). Same domain code, different products.
@@ -215,13 +253,14 @@ class Container:
             cfg = {k: _require_env(k) for k in ("UCP_MYSQL_DSN", "UCP_NATS_URL", "UCP_BAO_ADDR", "UCP_BAO_TOKEN")}
             dsn, schema = cfg["UCP_MYSQL_DSN"], os.environ.get("UCP_MYSQL_SCHEMA", "ucp")
             self.aggregates = MySqlAggregateStore(dsn, schema, clock=self.clock.now)
-            self.ledger = MySqlLedgerStore(dsn, schema)
-            self.graph = MySqlGraphStore(dsn, schema)
+            my = self.aggregates.db
+            self.ledger = MySqlLedgerStore(dsn, schema, share=my)
+            self.graph = MySqlGraphStore(dsn, schema, share=my)
             self.stream = NatsEventStream(cfg["UCP_NATS_URL"], prefix=schema, replicas=int(os.environ.get("UCP_NATS_REPLICAS", "1")))
             self.kms = OpenBaoKeyManager(cfg["UCP_BAO_ADDR"], cfg["UCP_BAO_TOKEN"], prefix=schema)
-            workflow_factory = lambda acts: MySqlWorkflowEngine(dsn, acts, schema)  # noqa: E731
-            self.rate_limiter = MySqlRateLimiter(dsn, schema, prefix=schema)
-            self.search_index = MySqlSearchIndex(dsn, schema)
+            workflow_factory = lambda acts: MySqlWorkflowEngine(dsn, acts, schema, share=my)  # noqa: E731
+            self.rate_limiter = MySqlRateLimiter(dsn, schema, prefix=schema, share=my)
+            self.search_index = MySqlSearchIndex(dsn, schema, share=my)
         else:
             raise ValueError("profile must be 'memory', 'sqlite', 'production' or 'alt'")
         # Model serving (§24.4.1): the reference deterministic models in process, or an external model server.
@@ -241,6 +280,7 @@ class Container:
         else:
             from ucp_memory.siem import InMemorySecurityEventSink
             self.siem_sink = InMemorySecurityEventSink()
+        self.defer = lambda fn: fn()   # work whose duration must not show in a response; serve.py runs it on background threads
         self.login_url = None          # set by a user-facing front end: req -> URL of its sign-in page
         self._keys: dict = {}
         self._system: dict = {}
@@ -277,7 +317,33 @@ class Container:
         # customer identity: jurisdiction, notifications, consent, fraud, registration, proofing, privacy
         self.channel = channel or MemoryMessageChannel()
         self.jurisdiction = JurisdictionService(self.aggregates, c)
-        self.notifications = NotificationService(self.aggregates, self.channel, c, self.kms, self.tenant_keys, self.identity)
+        self.settings = PlatformSettings(self.aggregates, self.kms, c)
+        self._settings_read: dict = {}
+        self.settings.on_change.append(self._settings_read.clear)
+        self.mail = ConfiguredChannel(self.settings, self.channel)
+        self.siem_sink = ConfiguredSink(self.settings, self.siem_sink)
+        self.dev_loopback_targets = os.environ.get("UCP_DEV_LOOPBACK_TARGETS") == "1"
+        from ucp_webapi import HttpsCaller
+        self.call_out = HttpsCaller(self.dev_loopback_targets)
+        self.webauthn.product = lambda: self.brand()["name"]
+        self.notifications = NotificationService(self.aggregates, self.mail, c, self.kms, self.tenant_keys, self.identity)
+        self.authn.notifications = self.notifications
+        self.notifications.overrides = lambda: self.setting("texts")
+        sent = self.metrics.counter("ucp_messages_total", "Message delivery attempts by channel, template and result", ("channel", "template", "result"))
+        self.notifications.delivery_observers.append(lambda channel, template, result: sent.inc(channel=channel, template=template, result=result))
+        self.recovery = RecoveryService(self.aggregates, self.authn, self.identity, self.notifications, c, rp_origin,
+                                        lambda call, uid: bool(self.authority.grants_of(call, uid, "ADMIN_AUTHORITY")),
+                                        lambda ctx: self._tenant_doc(ctx).get("root_admins", []))
+        self.signups = SignupService(self.aggregates, c, lambda: self.notifications.channel, self.bootstrap_tenant, self.tenancy, self.notifications,
+                                     rp_origin, *signup_from_env(), configured=lambda: self.settings.get("signup"))
+        self.email_change = EmailChangeService(self.aggregates, self.authn, self.identity, self.notifications, self.recovery, c)
+        self.directory = OrganizationDirectory(self.aggregates, c, self.tenancy, self.identity, self.notifications, lambda: self.notifications.channel, rp_origin)
+        self.identity.email_observers.append(self.directory.note)
+        self.administrators = AdministratorService(self.aggregates, self.identity, self.authority, self.tenancy, c, self.system)
+        self.operators = OperatorService(self.aggregates, self.kms, c, self.settings, self.mail, self.notifications, rp_origin)
+        self.billing = BillingService(self.aggregates, c, self.settings, self.identity, self.notifications, self.tenancy, self.call_out, rp_origin)
+        self.signups.on_created.append(self.billing.welcome)
+        self.governance.before_joiner.append(self.billing.seat_guard)
         self.localization = LocalizationService(self.aggregates, self.jurisdiction, c)
         self.consent = ConsentService(self.aggregates, self.kms, self.identity, self.jurisdiction, c, self.tenant_keys)
         self.fraud = FraudService(self.aggregates, self.identity, c, self.system)
@@ -288,9 +354,17 @@ class Container:
         self.registration = RegistrationService(self.aggregates, self.identity, self.authn, self.consent, self.fraud, self.notifications,
                                                 self.jurisdiction, self.relationships, c, self.governance.apply_birthright)
         self.proofing = ProofingService(self.aggregates, self.identity, self.consent, self.jurisdiction,
-                                        identity_verifier or ReferenceIdentityVerifier(), screening_lists or ReferenceScreeningList(), c)
+                                        identity_verifier or (ReferenceIdentityVerifier() if reference_checks else None),
+                                        external_checks.ConfiguredScreening(self.settings, self.call_out, screening_lists or (ReferenceScreeningList() if reference_checks else None)), c)
+        self.proofing.hosted = external_checks.HostedIdentity(self.aggregates, c, self.settings, self.call_out)
+        self.settings.checks["IDENTITY"], self.settings.checks["SCREENING"] = external_checks.check_identity, external_checks.check_screening
+        self.settings.hosts["IDENTITY"] = self.settings.hosts["SCREENING"] = provider_engine.hosts
+        self.external = external_sign_in.ExternalSignIn(self.aggregates, self.settings, self.authn, self.identity, self.notifications, c, self.call_out, rp_origin)
+        self.settings.checks["SIGN_IN"], self.settings.hosts["SIGN_IN"] = external_sign_in.check, lambda d, v: [external_sign_in.issuer_of(d, v)]
         self.privacy = PrivacyService(self.aggregates, self.identity, self.authn, self.authority, self.consent, self.evidence, self.ledger,
                                       self.kms, self.jurisdiction, self.notifications, c, self.tenant_keys, self.system)
+        self.retention = RetentionService(self.aggregates, self.ledger, self.stream, self.kms, c, lambda: self.settings.get("retention"),
+                                          lambda call: bool(self.privacy.holds.find(call, "state", "ACTIVE")))
         # physical access and digital keys
         self.spatial = SpatialService(self.aggregates, self.tenancy, self.entitlements, self.kms, c, self.system)
         self.digital_keys = DigitalKeyService(self.aggregates, self.spatial, self.identity, self.decisions, self.kms, c, self.system)
@@ -321,7 +395,6 @@ class Container:
         self.forensics = ForensicsService(self.aggregates, self.identity, self.privacy, self.evidence, self.ledger, self.kms, c, self.tenant_keys)
         self.fairness = FairnessService(self.aggregates, c)
         # provisioning to downstream applications (SCIM)
-        self.dev_loopback_targets = os.environ.get("UCP_DEV_LOOPBACK_TARGETS") == "1"
         self.provisioning = ProvisioningService(self.aggregates, self.identity, self.authority, self.entitlements, self.privacy, self.kms, c,
                                                 self.tenant_keys, self._provisioning_connector)
         self.authority.grant_observers.append(self.provisioning.observe_grant)
@@ -342,9 +415,10 @@ class Container:
         self.households = HouseholdService(self.aggregates, self.identity, self.relationships, c)
         self.reviews = ReviewSignoffService(self.aggregates, self.identity, c)
         # ---- the last of §24.4: the decision cache, model serving, breach notification, tokenization and SIEM ----
-        self.decision_cache = DecisionCache(self.rate_clock, ttl_ns=int(float(os.environ.get("UCP_DECISION_CACHE_TTL_S", "10"))) * 1_000_000_000,
+        self.decision_cache = DecisionCache(c, ttl_ns=int(float(os.environ.get("UCP_DECISION_CACHE_TTL_S", "10"))) * 1_000_000_000,
                                             max_entries=int(os.environ.get("UCP_DECISION_CACHE_ENTRIES", "100000")))
         self.decisions.cache = self.decision_cache
+        self.decisions.access_generation = Generation(self.aggregates, "access", c)
         self.models = ModelService(self.aggregates, self.model_port, c)
         self.decisions.model_service = self.models
         self.decisions.model_scorer = lambda call, feats: self.models.scorer(call, "RISK", feats)
@@ -355,17 +429,54 @@ class Container:
         self.metrics.gauge("ucp_decision_cache_hit_ratio", "Decision cache hit ratio", fn=lambda: self.decision_cache.stats()["hit_ratio"])
         self.breaches = BreachService(self.aggregates, self.kms, c, self.tenant_keys, self.jurisdiction, self.notifications,
                                       self.compliance, self.identity, self.privacy)
-        self.breaches.on_open.append(lambda call, uid, subjects: self.decision_cache.invalidate_all())
+        # Everything a decision reads moves the access generation, so no process replays a decision made before the change.
+        for repo in (self.authority.grants, self.authority.roots, self.entitlements.actions, self.entitlements.roles, self.identity.principals,
+                     self.relationships.rels, self.tenancy.scopes, self.fraud.alerts, self.physical.presence, self.spatial.sites,
+                     self.spatial.spaces, self.breaches.incidents):
+            repo.also_on_write(self.decisions.access_generation.bump)
         self.tokens = TokenizationService(self.aggregates, self.kms, c, self.tenant_keys)
         self.privacy.token_purger.append(lambda call, subject: self.tokens.purge_subject(call, subject)["tokens_purged"])
         self.siem = SecurityEventExporter(self.siem_sink, c, batch_size=int(os.environ.get("UCP_SIEM_BATCH", "500")),
                                           min_severity=os.environ.get("UCP_SIEM_MIN_SEVERITY", "INFO"))
         self.siem.subscribe(self)
         self.compliance.integrity_hook.append(lambda ctx, ok, detail: self.siem.record_integrity(ctx, ok, detail))
-        self.consent.withdrawal_observers.append(lambda call, subject, purposes: self.decision_cache.invalidate_all())
         self.metrics.gauge("ucp_siem_pending", "Security events buffered for the SIEM", fn=lambda: self.siem.pending())
         exported = self.metrics.counter("ucp_siem_exported_total", "Security events accepted by the SIEM", ("category",))
         self.siem.observers.append(lambda e: exported.inc(category=e["category"]))
+
+    # ---- what the operator set on screen, read often ----
+    def setting(self, name: str):
+        hit = self._settings_read.get(name)
+        if not hit or time.monotonic() - hit[1] > 15:
+            hit = self._settings_read[name] = (self.settings.get(name), time.monotonic())
+        return hit[0]
+
+    def brand(self) -> dict:
+        return self.setting("brand") or platform_texts.DEFAULT_BRAND
+
+    def limit(self, bucket: str) -> tuple[float, float]:
+        mine = (self.setting("rate-limits") or {}).get(bucket)
+        return (mine["per_minute"] / 60, mine["at_once"]) if mine else self.rate_limits[bucket]
+
+    def test_monitoring(self, uid: str) -> dict:
+        try:
+            sink(self.settings.opened(uid)[1]).export(Ctx("platform", "eu"), [{"event_id": "test", "occurred_at": self.clock.now(), "tenant": "platform", "sovereign": "eu", "severity": "INFO",
+                                                                              "category": "TEST", "action": "connection.test", "actor": "system", "outcome": "EVENT", "source": "ucp-trust", "details": {}}])
+            return {"ok": True, "message": "The service accepted a test event."}
+        except ContractError as e:
+            return {"ok": False, "message": str(e)}
+
+    def test_checks(self, uid: str) -> dict:
+        doc, values = self.settings.opened(uid)
+        try:
+            external_checks.ask(provider_engine.Provider(doc["definition"], values, self.call_out), doc["name"], "test")
+            return {"ok": True, "message": "The service accepted the credentials."}
+        except (DomainError,) as e:
+            return {"ok": False, "message": e.message}
+
+    def test_email(self, uid: str, to: str) -> dict:
+        from ..api.operator_routes import test_email
+        return test_email(self.settings, smtp, uid, to)
 
     def _provisioning_connector(self, base_url: str, token: str):
         from ucp_scim import ScimConnector
@@ -419,13 +530,15 @@ class Container:
         self._actions_ok.add(k)
         return added
 
-    def ctx_for(self, tenant: str) -> Ctx:
+    def ctx_for(self, tenant: str, even_suspended: bool = False) -> Ctx:
         for sov in ("eu", "us", "in"):
             try:
-                self.tenancy.tenant(sov, tenant)
-                return Ctx(tenant, sov)
+                doc = self.tenancy.tenant(sov, tenant)
             except NotFound:
                 continue
+            if doc["state"] == "SUSPENDED" and not even_suspended:
+                raise Forbidden("this organization is suspended; contact support")
+            return Ctx(tenant, sov)
         raise NotFound("unknown tenant")
 
     def readiness(self) -> dict:
@@ -456,7 +569,10 @@ class Container:
         return self.relay.process(ctx) + self.relay.process(Ctx("platform", ctx.sovereign))
 
     # ---- tenant bootstrap -------------------------------------------------------------------
-    def bootstrap_tenant(self, name: str, sovereign: str, admins: list[dict], isolation_tier: str = "I1") -> dict:
+    def bootstrap_tenant(self, name: str, sovereign: str, admins: list[dict], isolation_tier: str = "I1",
+                         enrollment_ttl_ns: int = DAY) -> dict:
+        if sovereign not in ("eu", "us", "in"):
+            raise InvalidRequest("sovereign must be eu, us or in")
         if len(admins) < 2:
             raise InvalidRequest("a tenant needs at least two root administrators (continuity, §05.6)")
         tid, ctx = self.tenancy.create_tenant_record(name, sovereign, isolation_tier)
@@ -507,14 +623,15 @@ class Container:
             grant = self.authority.issue(sys_call, root, uid, "ADMIN_AUTHORITY", {"actions": ["ucp:*"]}, root_scope,
                                          redelegable=True, max_depth=2, justification="root administrator")
             out_admins.append({"principal": uid, "email": a["email"], "admin_grant": grant,
-                               "enrollment_code": self.authn.issue_enrollment(sys_call, uid)})
+                               "enrollment_code": self.authn.issue_enrollment(sys_call, uid, enrollment_ttl_ns)})
         hr_client = self.authn.create_client(sys_call, hr)
         pep_client = self.authn.create_client(sys_call, pep)
         self.tenancy.finish_tenant(sovereign, tid, {"keys": self._keys[(tid, sovereign)], "system": self._system[(tid, sovereign)],
                                                     "root_admins": [a["principal"] for a in out_admins]})
+        address = self.directory.assign(ctx, name)
         self.flush(ctx)
         self.evidence.seal(ctx, self._keys[(tid, sovereign)]["evidence"])
-        return {"tenant": tid, "sovereign": sovereign, "root_scope": root_scope, "root_of_authority": root, "admins": out_admins,
+        return {"tenant": tid, "address": address, "sovereign": sovereign, "root_scope": root_scope, "root_of_authority": root, "admins": out_admins,
                 "clients": {"hr": {"client_id": hr_client[0], "client_secret": hr_client[1]},
                             "pep": {"client_id": pep_client[0], "client_secret": pep_client[1]}}}
 

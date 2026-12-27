@@ -59,6 +59,22 @@ capabilities: {drop: [ALL]}
 - name: UCP_RATE_LIMITS
   value: {{ toJson . | quote }}
 {{- end }}
+{{- if .Values.signup.enabled }}
+- name: UCP_SIGNUP
+  value: "on"
+- name: UCP_SIGNUP_TERMS_URL
+  value: {{ required "signup.termsUrl is needed when signup.enabled is true" .Values.signup.termsUrl | quote }}
+{{- end }}
+{{- if .Values.smtp.host }}
+- name: UCP_SMTP_HOST
+  value: {{ .Values.smtp.host | quote }}
+- name: UCP_SMTP_PORT
+  value: {{ .Values.smtp.port | quote }}
+- name: UCP_SMTP_SECURITY
+  value: {{ .Values.smtp.security | quote }}
+- name: UCP_SMTP_FROM
+  value: {{ .Values.smtp.from | quote }}
+{{- end }}
 {{- if .Values.otel.endpoint }}
 - name: UCP_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}

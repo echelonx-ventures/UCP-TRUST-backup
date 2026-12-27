@@ -41,31 +41,36 @@ class DecisionService:
         self.tracer = Tracer(None)         # set by the container
         self.decision_observers: list = []  # fn(request, result): metrics
         self.cache = None                  # set by the container: §13.13 decision cache, off when None
+        self.access_generation = None      # set by the container: moves on every write a decision reads (cache key)
         self.model_service = None          # set by the container: §24.4.1 model-serving port, feeds the risk ensemble
         self.model_scorer = None           # set by the container: fn(call, features) -> [{ref, score, model_version}]
         self.cache_observers: list = []    # fn("hit"|"miss"): metrics
 
     # ---- §13.2.5 request idempotency: the same inputs and versions replay the same decision within the TTL -------
-    def _cache_key(self, call: Call, request: dict, bundle):
-        if self.cache is None:
-            return None, None
-        subject = self._cache_subject(call, request)
+    def _cache_key(self, call: Call, request: dict, bundle) -> tuple[str | None, str | None]:
+        if self.cache is None or (request.get("resource") or {}).get("data_subject"):
+            return None, None                        # consent can lapse at any moment: personal-data decisions are always evaluated
+        generation = self.access_generation.current(call) if self.access_generation is not None else None   # before any input is read
+        subject, strength = self._cache_subject(call, request)
         if subject is None:
             return None, None
         versions = {"policy_bundle": bundle[1], "trust_model": TRUST_MODEL, "risk_model": RISK_MODEL,
-                    "engine": "cpl-ref-1.0", "models": self.model_service and self.model_service.versions(call)}
+                    "engine": "cpl-ref-1.0", "models": self.model_service and self.model_service.versions(call),
+                    "tenant": [call.ctx.tenant, call.ctx.sovereign], "access": generation, "session": strength}
         return self.cache.key(request, versions, subject), subject
 
-    def _cache_subject(self, call: Call, request: dict) -> str | None:
-        """Resolves the subject before evaluating so the entry can be scoped to it (and a revoked session is a miss)."""
+    def _cache_subject(self, call: Call, request: dict) -> tuple[str | None, list | None]:
+        """The subject and the strength of its session, checked before the cache is asked (so an ended session is a miss)."""
         try:
             if request.get("session_token"):
-                return self.authn.validate(call, request["session_token"])["principal"]
-            if request.get("session_ref"):
-                return self.authn.session_by_ref(call, request["session_ref"])["principal"]
+                s = self.authn.validate(call, request["session_token"])
+            elif request.get("session_ref"):
+                s = self.authn.session_by_ref(call, request["session_ref"])
+            else:
+                return request.get("subject"), None
         except Exception:  # noqa: BLE001 — an unusable session falls through to the full pipeline, which reports it
-            return None
-        return request.get("subject")
+            return None, None
+        return s["principal"], [s["aal"], s["phishing_resistant"]]
 
     def decide(self, call: Call, request: dict) -> dict:
         with self.tracer.span("ucp.decide", attributes={"ucp.action": request.get("action", "?")}) as sp:
@@ -87,6 +92,7 @@ class DecisionService:
             if cached is not None:
                 out = dict(cached)
                 out["cached"] = True
+                trace["subject"] = subject               # the evidence names the person, not the application that asked
                 self._evidence(call, request, trace, out, now, decision_id, cached=True)
                 out["decision_id"] = decision_id
                 out["latency_ms"] = round((self.clock.now() - now) / 1e6, 3)
@@ -101,10 +107,11 @@ class DecisionService:
             out = self._result("DENY", "NORMALIZE", [f"{type(ex).__name__}: {ex.message}"], trace)
         self._evidence(call, request, trace, out, now, decision_id)
         if cache_key is not None:
-            self.cache.put(cache_key, subject or trace.get("subject"),
+            self.cache.put(cache_key,
                            {**{k: out.get(k) for k in ("outcome", "deciding_step", "obligations", "matched_rules", "challenge",
                                                        "defer", "versions", "trust", "risk")},
-                            "explanation": {"summary": out["explanation"]["summary"], "reasons": out["explanation"]["reasons"]}})
+                            "explanation": {"summary": out["explanation"]["summary"], "reasons": out["explanation"]["reasons"]}},
+                           valid_until=trace.get("grants_until"))
         out["decision_id"] = decision_id
         out["latency_ms"] = round((self.clock.now() - now) / 1e6, 3)
         return out
@@ -249,6 +256,8 @@ class DecisionService:
         # 4. authority: only grants with valid chains to the root count
         roles = self.entitlements.effective_roles(call, subject_uid)
         admin_grant = self.authority.admin_permitted(call, subject_uid, action_code, resource["scope"]) if action["admin"] else None
+        until = [r["valid_until"] for r in roles] + ([self.authority.grants.get(call, admin_grant)[0]["valid_until"]] if admin_grant else [])
+        trace["grants_until"] = min((u for u in until if u is not None), default=None)      # a cached decision ends with them
         scopes = {resource["scope"]} | {r["scope"] for r in roles}
         parents, ceilings = self.tenancy.scope_data(call, scopes)
 

@@ -12,7 +12,7 @@ import math
 import threading
 import uuid
 
-from ucp_contracts import IdentityVerificationProvider, Invalid, MessageChannel, ScreeningListProvider, SpanExporter
+from ucp_contracts import IdentityVerificationProvider, Invalid, MessageChannel, ScreeningListProvider, SpanExporter, Unavailable
 
 from .search_graph import normalize_tokens
 
@@ -32,6 +32,13 @@ class MemoryMessageChannel(MessageChannel):
 
     def last_to(self, address: str) -> dict | None:
         return next((m for m in reversed(self.sent) if m["to"] == address), None)
+
+
+class NoMessageChannel(MessageChannel):
+    """A server without email settings: every send fails visibly (delivery record, metric, log), never silently."""
+
+    def send(self, ctx, channel, address, subject, body):
+        raise Unavailable("no message channel is configured (set UCP_SMTP_HOST)")
 
 
 MRZ_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")

@@ -149,3 +149,17 @@ class RedisEventStream(EventStream):
         """Failover is performed by Redis Sentinel or Cluster, not by the client. Acknowledged publishes
         survive it when `replicas` > 0 (each publish waited for replica confirmation)."""
         return None
+
+    def trim(self, ctx, stream, keep):
+        """The ids of removed events go as well, so the idempotency table does not outgrow the stream."""
+        parts, ids, removed = self._partitions(ctx, stream), self._k(ctx, stream, "ids"), 0
+        for p in range(parts):
+            part = self._k(ctx, stream, f"p{p}")
+            last = int(self.r.hget(self._k(ctx, stream, "meta"), f"n:{p}") or 0) - max(1, keep)
+            while last > 0:
+                batch = self.r.xrange(part, "-", f"0-{last}", count=1000)
+                if not batch:
+                    break
+                self.r.hdel(ids, *[f[b"e"] for _, f in batch])
+                removed += self.r.xdel(part, *[i for i, _ in batch])
+        return removed

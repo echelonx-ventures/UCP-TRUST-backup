@@ -41,6 +41,7 @@ class IdentityService:
         self.identifiers = Repository(store, "identifier", clock)
         self.state_observers: list = []        # fn(call, uid, new_state, reason): e.g. revoke physical keys on suspension
         self.attribute_observers: list = []    # fn(call, uid): e.g. push changed attributes to downstream applications
+        self.email_observers: list = []        # fn(call, email, added): a person got or lost this address
         self.search_index = None                # SearchIndex provider (set by the container): directory search
         self.index_state = Generation(store, "directory-index-failures", clock)
 
@@ -70,8 +71,44 @@ class IdentityService:
                "created_at": now, "flags": []}
         self.principals.create(call, uid, doc, "identity.principal.created",
                                {"principal_type": principal_type, "identifier_count": len(claimed)})
+        self._emails(call, doc, True)
         self._index(call, doc)
         return uid
+
+    def _emails(self, call: Call, doc: dict, added: bool) -> None:
+        if doc["principal_type"].startswith("PRN.HUM."):
+            for i in doc["identifiers"]:
+                if i["namespace"] == "EMAIL":
+                    for fn in self.email_observers:
+                        fn(call, i["value"], added)
+
+    def change_email(self, call: Call, uid: str, email: str, method: str) -> str:
+        """Gives a person a new, already verified address and frees the old one. Returns the old one. The new address is claimed
+        first, so a stop halfway leaves both leading to this person, never one leading to nobody."""
+        norm, before = normalize_identifier("EMAIL", email), self.get(call, uid)
+        old = next((i for i in before["identifiers"] if i["namespace"] == "EMAIL"), None)
+        if old is None:
+            raise GuardFailed("the account has no email address")
+        if old["value"] == norm:
+            raise InvalidRequest("this is the address the account already has")
+        key = f"EMAIL:{norm}"
+        try:
+            self.identifiers.create(call, key, {"principal": uid, "namespace": "EMAIL", "state": "ACTIVE"}, "identity.identifier.added",
+                                    {"principal_ref": uid, "namespace": "EMAIL"})
+        except AlreadyExists:
+            raise AlreadyExists("this address belongs to another account") from None
+
+        def swap(d):
+            d["identifiers"] = [i for i in d["identifiers"] if i["namespace"] != "EMAIL"] + [
+                {"namespace": "EMAIL", "value": norm, "key": key, "verification": {"status": "VERIFIED", "method": method}}]
+        d = self._mutate(call, uid, swap, "identity.email.changed", {"method": method})
+        self.identifiers.store.delete(call.ctx, "identifier", old["key"], self.identifiers.get(call, old["key"])[1], "HARD")
+        self._emails(call, before, False)
+        self._emails(call, d, True)
+        self._index(call, d)
+        for fn in self.attribute_observers:
+            fn(call, uid)
+        return old["value"]
 
     def get(self, call: Call, uid: str) -> dict:
         return self.principals.get(call, uid)[0]
@@ -240,6 +277,7 @@ class IdentityService:
                 self.identifiers.store.delete(call.ctx, "identifier", ident["key"], iv, "HARD")
             except NotFound:
                 pass
+        self._emails(call, doc, False)
         self.principals.store.delete(call.ctx, "principal", uid, v, "HARD")
         stub = {"uid": uid, "principal_type": doc["principal_type"], "state": "DEACTIVATED", "display_name": "Erased user",
                 "identifiers": [], "attributes": {}, "accountable_parties": [], "created_at": doc["created_at"],

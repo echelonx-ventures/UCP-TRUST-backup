@@ -5,6 +5,7 @@ service (API-4). `Api.handle` is transport-independent; `serve()` exposes it ove
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import ipaddress
@@ -16,10 +17,10 @@ import ssl
 import threading
 import time
 import traceback
-from urllib.parse import parse_qsl, unquote, urlencode
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ucp_contracts import ContractError, Ctx
+from ucp_contracts import ContractError, Ctx, Unavailable
 
 from ..core.errors import DomainError, Forbidden, InvalidRequest, NotFound, RateLimited, Unauthenticated
 from ..core.store import Call
@@ -27,7 +28,9 @@ from ..core.util import DAY
 from ..federation.service import FederationError
 from ..federation.oidc import OidcAdapter
 from ..federation.saml import SamlAdapter
+from ..tenancy.signup import clean_email, clean_name
 from .governance_routes import GovernanceRoutes
+from .operator_routes import OperatorRoutes
 from .production_routes import ProductionRoutes
 
 log = logging.getLogger("ucp.api")
@@ -39,6 +42,9 @@ UI_HEADERS = {"Content-Security-Policy": "default-src 'self'; script-src 'self';
 MAX_BODY = 256 * 1024
 LIMIT_EXEMPT = ("/v1/health", "/v1/ready", "/metrics")
 AUTH_ROUTES = ("/v1/registrations", "/oidc/{tenant}/token", "/credentials/{tenant}/token", "/v1/workload/challenge")
+CORS_OIDC = re.compile(r"^/oidc/(?P<tenant>[^/]+)/(?P<what>token|userinfo|revoke|jwks|\.well-known/openid-configuration)$")
+CORS_NEVER = ("/v1/platform/", "/v1/auth/operator/", "/v1/auth/external/", "/v1/auth/sso-cookie")
+TENANT_PATHS = ("/oidc/", "/saml/", "/credentials/", "/verify/")       # these name their tenant in the path
 AUTH_PREFIXES = ("/v1/auth/", "/v1/registrations/")
 
 
@@ -58,7 +64,7 @@ class Request:
         else:
             try:
                 self.json = json.loads(body) if body else {}
-            except ValueError:
+            except (ValueError, RecursionError):              # thousands of nested brackets exhaust the parser
                 raise InvalidRequest("body must be JSON") from None
             if not isinstance(self.json, dict):
                 raise InvalidRequest("body must be a JSON object")
@@ -66,6 +72,7 @@ class Request:
         self.ctx: Ctx | None = None
         self.call: Call | None = None
         self.token: str | None = None
+        self.operator: dict | None = None      # the signed-in platform operator, on /v1/platform routes
 
     def need(self, *fields):
         missing = [f for f in fields if self.json.get(f) in (None, "")]
@@ -88,7 +95,7 @@ class Request:
         return v
 
 
-class Api(GovernanceRoutes, ProductionRoutes):
+class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
     def __init__(self, container):
         self.c = container
         self.oidc = OidcAdapter(container)
@@ -96,6 +103,7 @@ class Api(GovernanceRoutes, ProductionRoutes):
         if container.login_url is None:      # this binding serves the console, so SSO sign-ins can land on it
             container.login_url = self._login_url
         self.routes = []
+        self._sites: dict = {}               # tenant -> (origins of its applications, read at)
         self.m_requests = container.metrics.counter("ucp_http_requests_total", "HTTP requests by route template and status",
                                                     ("method", "route", "status"))
         self.m_latency = container.metrics.histogram("ucp_http_request_duration_seconds", "HTTP request latency", ("route",))
@@ -104,6 +112,7 @@ class Api(GovernanceRoutes, ProductionRoutes):
         self.m_malformed = container.metrics.counter("ucp_http_malformed_total", "Requests rejected as malformed input after reaching a handler",
                                                      ("route",))
         r = self._route
+        self._operator_routes(r)
         r("GET", r"/v1/health", self.health, auth=None)
         r("GET", r"/v1/ready", self.ready, auth=None)
         r("GET", r"/metrics", self.metrics, auth=None)
@@ -111,6 +120,29 @@ class Api(GovernanceRoutes, ProductionRoutes):
         r("POST", r"/v1/auth/enroll/password", self.enroll_password, auth="optional")
         r("POST", r"/v1/auth/enroll/totp", self.enroll_totp, auth="optional")
         r("POST", r"/v1/auth/enroll/device-key", self.enroll_device, auth="optional")
+        r("POST", r"/v1/auth/second-factor/code", self.factor_code_send, auth="session")
+        r("POST", r"/v1/auth/second-factor/confirm", self.factor_code_confirm, auth="session")
+        r("GET", r"/", self.root, auth=None)
+        r("GET", r"/v1/signups/settings", self.signup_settings, auth=None)
+        r("POST", r"/v1/signups", self.signup_start, auth=None)
+        r("POST", r"/v1/signups/confirm", self.signup_confirm, auth=None)
+        r("GET", r"/v1/sign-in/organizations/(?P<address>[a-zA-Z0-9-]{1,40})", self.org_find, auth=None)
+        r("POST", r"/v1/auth/find-organization", self.org_mail, auth=None)
+        r("GET", r"/v1/organization", self.org_get, auth="session")
+        r("PUT", r"/v1/organization/address", self.org_address, auth="session")
+        r("GET", r"/v1/administrators", self.adm_list, auth="session")
+        r("POST", r"/v1/administrators/changes", self.adm_propose, auth="session")
+        r("POST", r"/v1/administrators/changes/(?P<uid>[^/]+)/(?P<op>approve|reject)", self.adm_decide, auth="session")
+        r("POST", r"/v1/me/email", self.my_email, auth="session")
+        r("POST", r"/v1/me/email/confirm", self.my_email_confirm, auth="session")
+        r("POST", r"/v1/people", self.person_invite, auth="session")
+        r("POST", r"/v1/people/(?P<uid>[^/]+)/remove", self.person_remove, auth="session")
+        r("POST", r"/v1/auth/password-reset", self.reset_start, auth="tenant")
+        r("POST", r"/v1/auth/password-reset/confirm", self.reset_confirm, auth="tenant")
+        r("POST", r"/v1/principals/(?P<uid>[^/]+)/sign-in-reset", self.sign_in_reset, auth="session")
+        r("GET", r"/v1/sign-in-resets", self.sign_in_resets, auth="session")
+        r("POST", r"/v1/sign-in-resets/(?P<uid>[^/]+)/(?P<op>approve|reject)", self.sign_in_reset_op, auth="session")
+        r("POST", r"/v1/platform/tenants/(?P<tenant>[^/]+)/sign-in-reset", self.op_sign_in_reset, auth="platform")
         r("POST", r"/v1/auth/login", self.login, auth="tenant")
         r("POST", r"/v1/auth/device/challenge", self.device_challenge, auth="tenant")
         r("POST", r"/v1/auth/device/login", self.device_login, auth="tenant")
@@ -392,23 +424,68 @@ class Api(GovernanceRoutes, ProductionRoutes):
         server span (continuing an incoming W3C traceparent) and is counted per route template and status."""
         client_ip = self._client_ip(client_ip, headers)
         info = {"route": "unmatched"}
+        cors = self._cors(path, headers)
         tp = next((v for k, v in headers.items() if k.lower() == "traceparent"), None)
         t0 = time.perf_counter()
         with self.c.tracer.span(f"HTTP {method}", kind="SERVER", traceparent=tp) as sp:
-            status, out, extra = self._dispatch(method, path, headers, body, client_ip, info)
+            status, out, extra = self._preflight(headers, client_ip, cors) if method == "OPTIONS" else self._dispatch(method, path, headers, body, client_ip, info)
             sp.name = f"{method} {info['route']}"
             sp.set("http.request.method", method)
             sp.set("http.route", info["route"])
             sp.set("http.response.status_code", status)
             if status >= 500:
                 sp.status = "ERROR"
-            extra = {**extra, "traceparent": sp.traceparent}
+            extra = {**extra, **cors, "traceparent": sp.traceparent}
         elapsed = time.perf_counter() - t0
         self.m_requests.inc(method=method, route=info["route"], status=str(status))
         self.m_latency.observe(elapsed, route=info["route"])
         access_log.info(json.dumps({"method": method, "route": info["route"], "status": status, "duration_ms": round(elapsed * 1000, 2),
                                     "trace_id": sp.trace_id}))
         return status, out, extra
+
+    # ---- browser applications on other sites (CORS) -------------------------------------------------------------------
+    def _cors(self, path: str, headers: dict) -> dict:
+        """What a page of another origin may read. Credentials (cookies) are never allowed, so nothing here acts for a person
+        who merely has the console open. Sign-in endpoints answer the sites of the tenant's own registered applications; the
+        API answers the sites the operator named."""
+        origin = next((v for k, v in headers.items() if k.lower() == "origin"), None)
+        if not origin or len(origin) > 300:
+            return {}
+        p = path.split("?", 1)[0]
+        m = CORS_OIDC.match(p)
+        if m and m["what"] in ("jwks", ".well-known/openid-configuration"):
+            return {"Access-Control-Allow-Origin": "*"}
+        if m:
+            sites = self._app_sites(m["tenant"])
+        elif p.startswith("/v1/") and not p.startswith(CORS_NEVER):
+            sites = (self.c.setting("web-origins") or {}).get("origins", [])
+        else:
+            return {}
+        return {"Access-Control-Allow-Origin": origin, "Access-Control-Expose-Headers": "WWW-Authenticate, Retry-After, traceparent",
+                "Vary": "Origin"} if origin in sites else {"Vary": "Origin"}
+
+    def _app_sites(self, tenant: str) -> set:
+        hit = self._sites.get(tenant)
+        if hit is None or time.monotonic() - hit[1] > 15:
+            try:
+                call = Call(ctx=self.c.ctx_for(unquote(tenant)), actor="anonymous")
+                uris = [u for p in self.c.federation.list_partners(call) if p["state"] == "ACTIVE" for u in p["redirect_uris"]]
+            except DomainError:
+                uris = []
+            if len(self._sites) > 10_000:
+                self._sites.clear()
+            hit = self._sites[tenant] = ({"{0.scheme}://{0.netloc}".format(urlsplit(u)) for u in uris}, time.monotonic())
+        return hit[0]
+
+    def _preflight(self, headers: dict, client_ip: str, cors: dict) -> tuple[int, dict, dict]:
+        try:
+            self._take("ip_anon", client_ip)
+        except RateLimited as e:
+            return e.status, {"error": e.to_dict()}, dict(e.headers)
+        if "Access-Control-Allow-Origin" not in cors:
+            return 403, {"error": {"code": "FORBIDDEN", "http_status": 403, "message": "this site may not call the API from a browser"}}, {}
+        return 204, {}, {"Access-Control-Allow-Methods": "GET, POST, PUT, DELETE", "Access-Control-Max-Age": "600",
+                         "Access-Control-Allow-Headers": "authorization, content-type, x-tenant, x-device-id, traceparent"}
 
     def _dispatch(self, method, path, headers, body, client_ip, info) -> tuple[int, dict, dict]:
         try:
@@ -431,6 +508,9 @@ class Api(GovernanceRoutes, ProductionRoutes):
                         raise InvalidRequest("NUL characters are not accepted")
                     self._authenticate(req, auth)
                     self._limit_after(req, template, auth)
+                    paying = req.ctx.tenant if req.ctx else req.params.get("tenant") if req.path.startswith(TENANT_PATHS) else None
+                    if paying:
+                        self.c.billing.gate(paying, method, req.path)
                     res = fn(req)
                     if req.ctx is not None and (method != "GET" or req.path.startswith(("/oidc/", "/saml/"))):
                         self.c.flush(req.ctx)
@@ -438,6 +518,9 @@ class Api(GovernanceRoutes, ProductionRoutes):
             return 404, {"error": {"code": "NOT_FOUND", "message": "no such route"}}, {}
         except DomainError as e:
             return e.status, {"error": e.to_dict()}, dict(getattr(e, "headers", {}))
+        except Unavailable as e:
+            log.error("%s", e)
+            return 503, {"error": {"code": "UNAVAILABLE", "http_status": 503, "message": "the service is busy; try again shortly"}}, {"Retry-After": "2"}
         except (TypeError, AttributeError, ValueError, KeyError, UnicodeError):
             # Wrongly typed input (a number where text was expected, a list for a key, ...) is the client's error. The
             # traceback is still logged, so a genuine bug reached by valid input shows up in the logs and in the fuzz suite.
@@ -465,7 +548,7 @@ class Api(GovernanceRoutes, ProductionRoutes):
         return peer
 
     def _take(self, bucket: str, key: str, cost: float = 1.0, scale: float = 1.0, ctx=None) -> None:
-        rate, burst = self.c.rate_limits[bucket]
+        rate, burst = self.c.limit(bucket)
         rate, burst = rate * scale, burst * scale
         try:
             ok, retry = self.c.rate_limiter.take(f"{bucket}:{key}", rate, burst, self.c.rate_clock.now(), cost)
@@ -479,7 +562,7 @@ class Api(GovernanceRoutes, ProductionRoutes):
 
     def _require(self, bucket: str, key: str, scale: float = 1.0, ctx=None) -> None:
         """Refuse when a whole token is not there, without taking one (the caller charges failures afterwards)."""
-        rate, burst = self.c.rate_limits[bucket]
+        rate, burst = self.c.limit(bucket)
         rate, burst = rate * scale, burst * scale
         try:
             have = self.c.rate_limiter.available(f"{bucket}:{key}", rate, burst, self.c.rate_clock.now())
@@ -531,9 +614,22 @@ class Api(GovernanceRoutes, ProductionRoutes):
         if mode is None:
             return
         if mode == "platform":
+            auth = req.headers.get("authorization", "")
+            if auth.startswith("Operator "):
+                req.operator = self.c.operators.authenticate(auth[9:].strip())
+                self.c.operators.check_role(req.operator, req.method)
+                req.headers["x-operator"] = req.operator["email"]              # what they typed does not matter
+                if req.path.startswith("/v1/platform/tenants/"):
+                    req.json["operator"] = req.operator["email"]
+                return
             key = req.headers.get("x-platform-key", "")
-            if not self.c.platform_key or key != self.c.platform_key:
+            if not self.c.platform_key or not hmac.compare_digest(key.encode(), self.c.platform_key.encode()):
                 raise Unauthenticated("platform key required")
+            if not self.c.operators.key_allowed():
+                raise Unauthenticated("the platform key is switched off; sign in with your operator account")
+            for name in {req.headers.get("x-operator"), req.json.get("operator")}:
+                if isinstance(name, str) and self.c.operators.known(name):
+                    raise Forbidden("this is the name of an operator account; sign in with it")
             return
         tenant = req.headers.get("x-tenant")
         if not tenant:
@@ -625,6 +721,141 @@ class Api(GovernanceRoutes, ProductionRoutes):
         (pk,) = req.text("public_key")
         uid = self.c.authn.enroll_device_key(call, pk, req.opt_text("label", "device"), req.opt_text("enrollment_code"), req.token)
         return 201, {"authenticator": uid}
+
+    def factor_code_send(self, req):
+        return 202, self.c.authn.send_factor_code(req.call, req.token)
+
+    def factor_code_confirm(self, req):
+        (code,) = req.text("code")
+        return 200, self.c.authn.confirm_factor_code(req.call, req.token, code)
+
+    # ---- company self sign-up and people ---------------------------------------------------
+    def root(self, req):
+        return 302, {"redirect": "/ui/"}, {"Location": "/ui/"}
+
+    def signup_settings(self, req):
+        return 200, self.c.signups.settings()
+
+    def signup_start(self, req):
+        company, name, email, region, cname, cemail = req.text("company", "name", "email", "region", "colleague_name", "colleague_email")
+        self.c.signups._need_enabled()
+        self._take("signup", req.client_ip)
+        self._take("signup_mail", hashlib.sha256(email.strip().casefold().encode()).hexdigest())
+        return 202, self.c.signups.start(company, name, email, region, cname, cemail, req.json.get("accept_terms"))
+
+    def signup_confirm(self, req):
+        (code,) = req.text("code")
+        self._take("ip_auth", req.client_ip)
+        self._require("signup_create", "all")
+        out = self.c.signups.confirm(code)
+        self._take("signup_create", "all")
+        req.ctx = out.pop("ctx")
+        return 201, out
+
+    def person_invite(self, req):
+        name, email, department = req.text("name", "email", "department")
+        self._authz(req, "ucp:person.manage")
+        uid, code = self.c.governance.invite(req.call, clean_name(name, "the name"), clean_email(email, "the email"), department, req.opt_text("manager"))
+        origin, tenant, n = self.c.recovery.origin, req.ctx.tenant, self.c.notifications
+        sent = n.send(req.call, "person_invite", email.strip(), {
+            "company": self.c.tenancy.tenant(req.ctx.sovereign, tenant)["name"], "inviter": self._name(req, req.call.actor), "tenant": tenant,
+            "link": f"{origin}/ui/#enroll?" + urlencode({"tenant": tenant, "email": email.strip(), "code": code}),
+            "sign_in": f"{origin}/ui/#login?" + urlencode({"tenant": tenant})}, recipient=uid)
+        return 201, {"principal": uid, "emailed": all(n.delivery(req.call, d)["state"] == "SENT" for d in n.request(req.call, sent)["deliveries"])}
+
+    def person_remove(self, req):
+        (reason,) = req.text("reason")
+        self._authz(req, "ucp:person.manage")
+        return 200, self.c.governance.remove(req.call, req.params["uid"], reason)
+
+    # ---- finding the organization; who administers it ------------------------------------
+    def org_find(self, req):
+        return 200, self.c.directory.resolve(req.params["address"])
+
+    def org_mail(self, req):
+        """The answer, and how long it takes, is the same whether or not the address has an account anywhere."""
+        address = clean_email(req.text("email")[0], "the email")
+        self._take("signup_mail", "find|" + hashlib.sha256(address.encode()).hexdigest())
+
+        def job():
+            try:
+                self.c.directory.mail_list(address)
+            except Exception:  # noqa: BLE001 — the requester cannot be told; the operator is
+                log.exception("finding an organization failed")
+        self.c.defer(job)
+        return 202, {"next": "CHECK_EMAIL"}
+
+    def org_get(self, req):
+        self._authz(req, "ucp:self.read")
+        return 200, self.c.directory.profile(req.ctx)
+
+    def org_address(self, req):
+        (address,) = req.text("address")
+        self._authz(req, "ucp:organization.manage")
+        return 200, self.c.directory.change(req.call, address)
+
+    def adm_list(self, req):
+        self._authz(req, "ucp:grant.read")
+        a = self.c.administrators
+        return 200, {"administrators": a.list(req.call), "pending": [{**d, "requested_by_name": self._name(req, d["requested_by"])} for d in a.pending(req.call)]}
+
+    def adm_propose(self, req):
+        principal, change, reason = req.text("principal", "change", "reason")
+        if change not in ("ADD", "REMOVE"):
+            raise InvalidRequest("change must be ADD or REMOVE")
+        self._authz(req, "ucp:administrator.manage")
+        return 201, self.c.administrators.propose(req.call, principal, change == "ADD", reason)
+
+    def adm_decide(self, req):
+        self._authz(req, "ucp:administrator.manage")
+        return 200, getattr(self.c.administrators, req.params["op"])(req.call, req.params["uid"])
+
+    def my_email(self, req):
+        (address,) = req.text("email")
+        return 202, self.c.email_change.start(req.call, req.token, clean_email(address, "the new email"), req.opt_text("password"))
+
+    def my_email_confirm(self, req):
+        (code,) = req.text("code")
+        return 200, self.c.email_change.confirm(req.call, req.token, code)
+
+    # ---- account recovery ---------------------------------------------------------------
+    def reset_start(self, req):
+        """Looking the address up and mailing the link happen after the answer, so neither the answer nor its timing tells
+        whether the address has an account."""
+        (address,) = req.text("email")
+        ctx = req.ctx
+
+        def job():
+            try:
+                self.c.recovery.start(Call(ctx=ctx, actor="anonymous"), address)
+                self.c.flush(ctx)
+            except Exception:  # noqa: BLE001 — the requester cannot be told; the operator is
+                log.exception("password reset request failed")
+        self.c.defer(job)
+        return 202, {"next": "CHECK_EMAIL"}
+
+    def reset_confirm(self, req):
+        code, password = req.text("code", "password")
+        return 200, self.c.recovery.confirm(req.call, code, password, req.opt_text("totp"))
+
+    def sign_in_reset(self, req):
+        (reason,) = req.text("reason")
+        self._authz(req, "ucp:sign_in.reset")
+        new = req.opt_text("new_email")
+        return 201, self.c.recovery.request(req.call, req.params["uid"], reason, clean_email(new, "the new email") if new else None)
+
+    def sign_in_resets(self, req):
+        self._authz(req, "ucp:sign_in.reset")
+        return 200, {"pending": self.c.recovery.pending(req.call)}
+
+    def sign_in_reset_op(self, req):
+        self._authz(req, "ucp:sign_in.reset")
+        return 200, getattr(self.c.recovery, req.params["op"])(req.call, req.params["uid"])
+
+    def op_sign_in_reset(self, req):
+        operator, address, reason = req.text("operator", "email", "reason")
+        new = req.opt_text("new_email")
+        return 201, self.c.recovery.operator_reset(self._operator(req, operator), address, reason, clean_email(new, "the new email") if new else None)
 
     def login(self, req):
         user, pw = req.text("username", "password")
@@ -1792,7 +2023,7 @@ class Api(GovernanceRoutes, ProductionRoutes):
         doc, secret = self.c.federation.register_partner(
             req.call, name, slug, uris, j.get("client_type", "CONFIDENTIAL"), j.get("scope"), j.get("allowed_scopes"),
             j.get("subject_type", "PAIRWISE"), j.get("released_roles"), j.get("post_logout_redirect_uris"), j.get("criticality", "LOW"),
-            j.get("classification", "INTERNAL"), j.get("min_acr"), j.get("supported_obligations"), j.get("protocol", "OIDC"))
+            j.get("classification", "INTERNAL"), j.get("min_acr"), j.get("supported_obligations"), j.get("protocol", "OIDC"), j.get("token_alg", "RS256"))
         iss = self.c.federation.issuer(req.ctx.tenant)
         return 201, {"application": doc, "client_secret": secret, "issuer": iss,
                      "discovery": f"{iss}/.well-known/openid-configuration"}
@@ -2099,21 +2330,69 @@ class ReloadingTLS:
         return self.current
 
 
+class Work:
+    """The threads that work on requests. Each connection has a thread of its own that only reads and writes, so slow clients
+    cost little; the work itself is done by a fixed number of threads that live as long as the server. They keep their
+    database connection, so a server process opens at most UCP_WORKER_THREADS connections for requests and a handful for its
+    background work. Keep the sum over all processes below what the database allows (PostgreSQL: 100 unless changed)."""
+
+    def __init__(self, threads: int, waiting: int = 20):
+        self.pool = concurrent.futures.ThreadPoolExecutor(max(1, threads), thread_name_prefix="ucp-worker")
+        self.places = threading.BoundedSemaphore(max(1, threads) * (1 + waiting))
+        self.busy, self._changed = 0, threading.Condition()
+
+    def run(self, api, method, path, headers, body, ip) -> tuple:
+        if path == "/v1/health":                              # touches no store: a busy server is still alive
+            return api.handle_ex(method, path, headers, body, ip)
+        if not self.places.acquire(blocking=False):
+            return 503, {"error": {"code": "OVERLOADED", "http_status": 503, "message": "the server is busy; try again shortly"}}, {"Retry-After": "2"}
+        try:
+            return self.pool.submit(api.handle_ex, method, path, headers, body, ip).result()
+        except RuntimeError:                                  # stopped while this request was arriving
+            return 503, {"error": {"code": "STOPPING", "http_status": 503, "message": "the server is restarting; try again"}}, {"Retry-After": "2"}
+        finally:
+            self.places.release()
+
+    def enter(self) -> None:
+        with self._changed:
+            self.busy += 1
+
+    def leave(self) -> None:
+        with self._changed:
+            self.busy -= 1
+            self._changed.notify_all()
+
+    def close(self, patience_s: float = 15.0) -> None:
+        """Lets requests that already arrived finish, answers included."""
+        with self._changed:
+            self._changed.wait_for(lambda: self.busy == 0, patience_s)
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
 def serve(container, host: str = "127.0.0.1", port: int = 8080, tls: ReloadingTLS | None = None, io_timeout_s: float = 30.0,
           sock=None):
     """sock: an already-listening socket shared by several worker processes (serve.py --workers)."""
 
-    api = Api(container)
+    api, work = Api(container), Work(int(os.environ.get("UCP_WORKER_THREADS", "16")))
+    connections = threading.BoundedSemaphore(int(os.environ.get("UCP_MAX_CONNECTIONS", "1000")))
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ucp-trust"
         timeout = io_timeout_s                   # a client that stops sending is dropped (slow-request protection)
 
         def _go(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(min(length, MAX_BODY + 1)) if length else b""
-            status, out, extra = api.handle_ex(self.command, self.path, dict(self.headers), body, self.client_address[0])
-            data = out if isinstance(out, bytes) else json.dumps(out, default=str).encode()
+            length = self.headers.get("Content-Length") or "0"
+            if not length.isdecimal() or self.headers.get("Transfer-Encoding"):
+                return self.send_error(411 if self.headers.get("Transfer-Encoding") else 400)
+            body = self.rfile.read(min(int(length), MAX_BODY + 1)) if int(length) else b""
+            work.enter()
+            try:
+                self._answer(*work.run(api, "GET" if self.command == "HEAD" else self.command, self.path, dict(self.headers), body, self.client_address[0]))
+            finally:
+                work.leave()
+
+        def _answer(self, status, out, extra):
+            data = b"" if status == 204 else out if isinstance(out, bytes) else json.dumps(out, default=str).encode()
             headers = {"Content-Type": "application/json", "Cache-Control": "no-store", **extra}
             headers["X-UCP-Instance"] = container.relay.instance
             if tls is not None:
@@ -2125,15 +2404,31 @@ def serve(container, host: str = "127.0.0.1", port: int = 8080, tls: ReloadingTL
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD":
+                self.wfile.write(data)
 
-        do_GET = do_POST = do_PUT = _go
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_OPTIONS = _go
 
         def log_message(self, fmt, *args):      # requests are logged once, structured, by the ucp.access logger
             pass
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+
+        def process_request(self, request, client_address):
+            if not connections.acquire(blocking=False):      # more open connections than this process can look after
+                return self.shutdown_request(request)
+            super().process_request(request, client_address)
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                connections.release()
+
+        def server_close(self):
+            super().server_close()
+            work.close()
 
         def finish_request(self, request, client_address):
             request.settimeout(io_timeout_s)     # accepted sockets may inherit non-blocking mode from a shared listener

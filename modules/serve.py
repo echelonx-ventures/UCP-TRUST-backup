@@ -8,6 +8,8 @@ events, graph, workflows and keys) in SQLite files, so the server can be restart
 under UCP_MASTER_KEY. Production deployments select their own providers in ucp/app/container.py.
 """
 import argparse
+import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -17,12 +19,18 @@ import sys
 import threading
 import time
 
+if sys.version_info < (3, 10) or not hasattr(hashlib, "scrypt"):
+    sys.exit(f"this server needs Python 3.10 or newer; this is {sys.version.split()[0]} ({sys.executable}). Start it with e.g. python3.13")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ucp  # noqa: E402,F401
 from ucp.api.http import ReloadingTLS, serve  # noqa: E402
 from ucp.app import jobs  # noqa: E402
-from ucp.app.container import Container  # noqa: E402
+from ucp.app.container import Container, message_channel_from_env, signup_from_env  # noqa: E402
+from ucp_contracts import ContractError, Ctx  # noqa: E402
+
+STOP_S = 25                              # how long workers may finish what they are doing (Kubernetes gives 30 s)
 
 
 class JsonFormatter(logging.Formatter):
@@ -54,14 +62,28 @@ def main():
     ap.add_argument("--workers", type=int, default=int(os.environ.get("UCP_WORKERS", "1")),
                     help="server processes sharing the port (sqlite or production profile); worker 0 also runs --jobs-interval")
     ap.add_argument("--run-jobs-once", action="store_true", help="run every scheduled job once and exit (Kubernetes CronJob)")
+    ap.add_argument("--migrate", action="store_true", help="upgrade the database to this release and exit (needed with UCP_AUTO_MIGRATE=off)")
+    ap.add_argument("--send-test-email", metavar="ADDRESS", help="send one message with the UCP_SMTP_* settings and exit")
     ap.add_argument("--origin", default=os.environ.get("UCP_RP_ORIGIN"),
                     help="public origin of this server (device-key signatures and token issuers are bound to it); "
                          "defaults to http://<host>:<port>, set it to the https URL users reach in production")
     args = ap.parse_args()
+    try:
+        args.channel = message_channel_from_env()
+        if args.send_test_email:
+            mid = args.channel.send(Ctx("platform", "eu"), "EMAIL", args.send_test_email, "Test message from UCP-TRUST",
+                                    "Email is working: this server can send sign-up and security codes.")
+            return print(f"accepted by the mail server as {mid}; check the inbox (and the spam folder)")
+    except (ValueError, ContractError) as e:
+        sys.exit(f"email: {e}")
+    try:
+        signup_from_env()
+    except ValueError as e:
+        sys.exit(f"sign-up: {e}")
     if bool(args.tls_cert) != bool(args.tls_key):
         sys.exit("--tls-cert and --tls-key go together")
     args.scheme = "https" if args.tls_cert else "http"
-    args.origin = (args.origin or f"{args.scheme}://{args.host}:{args.port}").rstrip("/")
+    args.origin = (args.origin or f"{args.scheme}://{'localhost' if args.host == '127.0.0.1' else args.host}:{args.port}").rstrip("/")
     if not os.environ.get("UCP_PLATFORM_KEY"):
         sys.exit("set UCP_PLATFORM_KEY to a long random secret (it protects tenant creation)")
     if args.profile == "sqlite" and len(os.environ.get("UCP_MASTER_KEY", "")) != 64:
@@ -72,6 +94,12 @@ def main():
     else:
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])
+    if args.migrate:
+        os.environ["UCP_AUTO_MIGRATE"] = "on"
+        Container(profile=args.profile, data_dir=args.data, rp_origin=args.origin, channel=args.channel, reference_checks=False)
+        return logging.info("the database is up to date")
+    if type(args.channel).__name__ == "NoMessageChannel":
+        logging.warning("no email settings in the environment: unless email is set up in the operator console (%s/ui/#operator), no codes or links can be sent", args.origin)
     if args.workers > 1 and not args.run_jobs_once:
         if args.profile == "memory":
             sys.exit("the memory profile keeps state inside one process; use --profile sqlite or production with --workers")
@@ -86,10 +114,17 @@ def supervise(args):
     sock.set_inheritable(True)
     children, stopping = {}, threading.Event()
 
+    signals = {signal.SIGTERM, signal.SIGINT}
+
     def spawn(i):
+        """The stop signals wait until the new worker is on the list (parent) or has given up the supervisor's handler
+        (child). Otherwise a stop arriving in between would miss the worker, and the supervisor would wait for it for ever."""
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
         pid = os.fork()
         if pid == 0:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            for sig in signals:
+                signal.signal(sig, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
             code = 0
             try:
                 run_worker(args, i, sock)
@@ -100,36 +135,48 @@ def supervise(args):
                 logging.shutdown()
                 os._exit(code)
         children[pid] = i
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+
+    def tell(sig):
+        for pid in list(children):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
 
     def stop(signum, frame):
         stopping.set()
-        for pid in list(children):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        tell(signal.SIGTERM)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     for i in range(args.workers):
         spawn(i)
     logging.info("supervisor %d: %d workers on %s:%d", os.getpid(), args.workers, args.host, args.port)
+    deadline = None
     while children:
+        if stopping.is_set() and deadline is None:
+            deadline = time.monotonic() + STOP_S
         try:
-            pid, status = os.wait()
+            pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             break
-        except InterruptedError:
+        if pid == 0:
+            if deadline is not None and time.monotonic() > deadline:
+                logging.error("%d worker(s) did not stop within %d s; ending them", len(children), STOP_S)
+                tell(signal.SIGKILL)
+                deadline = float("inf")
+            stopping.wait(0.2) if deadline is None else time.sleep(0.05)
             continue
         i = children.pop(pid, None)
         if i is not None and not stopping.is_set():
             logging.warning("worker %d (pid %d) exited with status %d; restarting", i, pid, status)
-            time.sleep(0.5)
-            spawn(i)
+            if not stopping.wait(0.5):
+                spawn(i)
     sock.close()
 
 
 def run_worker(args, index: int, sock):
-    c = Container(profile=args.profile, data_dir=args.data, rp_origin=args.origin)
+    c = Container(profile=args.profile, data_dir=args.data, rp_origin=args.origin, channel=args.channel, reference_checks=False)
     if args.run_jobs_once:
         report = jobs.run_once(c)
         c.tracer.flush()
@@ -137,6 +184,8 @@ def run_worker(args, index: int, sock):
         logging.info("jobs ran for %d tenant(s)%s", len(report), f"; failed: {errors}" if errors else "")
         sys.exit(1 if errors else 0)
     tls = ReloadingTLS(args.tls_cert, args.tls_key, args.tls_client_ca, args.tls_require_client_cert) if args.tls_cert else None
+    background = concurrent.futures.ThreadPoolExecutor(2, thread_name_prefix="ucp-deferred")
+    c.defer = background.submit
     httpd = serve(c, args.host, args.port, tls, sock=sock)
     stop = threading.Event()
 
@@ -153,6 +202,7 @@ def run_worker(args, index: int, sock):
             except Exception:  # noqa: BLE001
                 logging.exception("relay retry failed")
     threading.Thread(target=relay_ticker, daemon=True, name="ucp-relay").start()
+    threading.Thread(target=c.siem.run, args=(stop,), daemon=True, name="ucp-siem").start()    # its buffer is this process's
     if args.jobs_interval > 0 and index == 0:
         def loop():
             while not stop.wait(args.jobs_interval):
@@ -161,6 +211,9 @@ def run_worker(args, index: int, sock):
     logging.info("listening on %s://%s:%d (profile=%s); console at %s/ui/", args.scheme, args.host, args.port, args.profile, args.origin)
     httpd.serve_forever()
     httpd.server_close()
+    background.shutdown(wait=True)           # password-reset mails already promised
+    c.siem.wake()
+    c.siem.flush()                           # what the last requests produced
     c.tracer.flush()
 
 

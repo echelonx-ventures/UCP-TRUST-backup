@@ -26,4 +26,12 @@ spec:
         {{- range .Values.networkPolicy.egressPorts }}
         - {port: {{ . }}, protocol: TCP}
         {{- end }}
+    - to:
+        {{- range .Values.networkPolicy.publicCIDRs }}
+        - ipBlock: {cidr: {{ . }}}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.publicPorts }}
+        - {port: {{ . }}, protocol: TCP}
+        {{- end }}
 {{- end }}

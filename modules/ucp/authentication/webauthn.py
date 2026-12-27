@@ -124,6 +124,7 @@ class WebAuthnService:
     def __init__(self, store, authn, identity, clock, rp_origin: str):
         self.authn, self.identity, self.clock = authn, identity, clock
         self.origin = rp_origin.rstrip("/")
+        self.product = lambda: "UCP-TRUST"        # the operator's product name (set by the container)
         self.rp_id = self.origin.split("://", 1)[-1].split(":")[0].split("/")[0]
         self.ceremonies = Repository(store, "webauthn_ceremony", clock)
         self.anchors = Repository(store, "webauthn_anchor", clock)
@@ -219,7 +220,7 @@ class WebAuthnService:
         c = self._issue(call, "webauthn.create", principal, {"binding": hashlib.sha256(binding.encode()).hexdigest()})
         name = next((i["value"] for i in p["identifiers"] if i["namespace"] in ("EMAIL", "USERNAME")), principal)
         return {"ceremony": c["ceremony"], "binding": binding, "publicKey": {
-            "rp": {"id": self.rp_id, "name": "UCP-TRUST"}, "user": {"id": handle, "name": name, "displayName": p["display_name"]},
+            "rp": {"id": self.rp_id, "name": self.product()}, "user": {"id": handle, "name": name, "displayName": p["display_name"]},
             "challenge": c["challenge"], "pubKeyCredParams": [{"type": "public-key", "alg": a} for a in (-8, -7, -257)],
             "timeout": CHALLENGE_TTL // 1_000_000, "excludeCredentials": existing,
             "authenticatorSelection": {"residentKey": "required", "userVerification": "required"},

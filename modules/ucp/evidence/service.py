@@ -34,9 +34,8 @@ class EvidenceService:
         entry["recorded_at"] = self.clock.now()
         data = canonical_json(entry).encode()
         for _ in range(20):
-            pos, head = self.ledger.head(ctx, SEGMENT)
-            try:
-                p, h = self.ledger.append(ctx, SEGMENT, data, head)
+            try:                                     # after whatever is last: writers queue in the store instead of racing for it
+                p, h = self.ledger.append(ctx, SEGMENT, data, None)
                 return {"position": p, "record_hash": h.hex()}
             except Conflict:
                 continue

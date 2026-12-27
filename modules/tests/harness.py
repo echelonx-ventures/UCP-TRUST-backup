@@ -2,12 +2,26 @@
 import base64
 import json
 import os
+import secrets
+import tempfile
+from unittest import mock
 
+from ucp.app.container import Container
 from ucp.authentication import factors
 from ucp.authentication.service import AuthenticationService
 from ucp_kernel.crypto import ed25519
 
 ORIGIN = "https://id.example.test"
+
+
+def fresh_container(clock, **kw):
+    """A container on empty stores of its own, in whichever profile the suite runs on."""
+    profile, data = os.environ.get("UCP_PROFILE", "memory"), None
+    if profile == "sqlite":
+        data = tempfile.mkdtemp(prefix="ucp-test-")
+    mine = {k: "t_" + secrets.token_hex(5) for k in ("UCP_PG_SCHEMA", "UCP_MYSQL_SCHEMA")}
+    with mock.patch.dict(os.environ, mine):
+        return Container(profile=profile, data_dir=data, clock=clock, rp_origin=ORIGIN, platform_key="pk", master_key=bytes(range(32)), **kw)
 
 
 class Client:

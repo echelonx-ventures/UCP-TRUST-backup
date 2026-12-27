@@ -26,7 +26,7 @@ COPY adapters ./adapters
 COPY policy ./policy
 COPY modules/ucp ./modules/ucp
 COPY modules/serve.py modules/backup.py ./modules/
-COPY deploy/docker-entrypoint.sh /usr/local/bin/ucp-entrypoint
+COPY --chmod=755 deploy/docker-entrypoint.sh /usr/local/bin/ucp-entrypoint
 USER 10001:10001
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --retries=3 \

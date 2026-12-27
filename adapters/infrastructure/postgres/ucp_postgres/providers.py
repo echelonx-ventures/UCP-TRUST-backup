@@ -5,6 +5,7 @@ Production notes:
 - One database (or cluster) per sovereign domain gives physical residency; `placements` reports where each
   sovereign's data lives and must match the deployment.
 - Each instance works inside one schema, so several deployments (or test runs) can share a server.
+- Tables are created and changed by versioned steps (ucp_kernel.migrations): append a Step, never edit one.
 - Connections are per thread; transactions use the server's own guarantees (unique keys for optimistic
   concurrency, row and advisory locks for compare-and-append and workflow claims, a trigger for ledger
   immutability).
@@ -14,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import logging
 import re
 import threading
 import time
@@ -24,29 +26,63 @@ import psycopg
 from psycopg import errors as pgerr
 
 from ucp_contracts import (GENESIS, ActivityFatal, ActivityRetryable, AggregateStore, Conflict, Edge, GraphStore, Invalid,
-                           LedgerRecord, LedgerStore, NotFound, Permission, SimulatedCrash, WorkflowEngine)
+                           LedgerRecord, LedgerStore, NotFound, Permission, SimulatedCrash, Unavailable, WorkflowEngine)
 from ucp_contracts import SearchIndex, has_nul
+from ucp_kernel.migrations import Step, pending
 from ucp_kernel.text import normalize_tokens
+
+log = logging.getLogger("ucp.migrations")
 
 _SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
 class _Pg:
-    """Per-thread autocommit connections bound to one schema."""
+    """Autocommit connections bound to one schema, one per thread. The stores of a server share them (`share`), so a server
+    uses at most one connection per working thread, however many stores it has; the number of threads is the pool size.
+    No store calls another one inside a transaction, so sharing is safe."""
 
-    def __init__(self, dsn: str, schema: str, ddl: str):
+    def __init__(self, dsn: str, schema: str, component: str, steps: list[Step], share: "_Pg | None" = None):
         if not _SCHEMA_RE.match(schema):
             raise Invalid("schema must be a lower-case SQL identifier")
         self.dsn, self.schema = dsn, schema
-        self._local = threading.local()
+        self.search_path = share.search_path if share else schema
+        self._local = share._local if share else threading.local()
         with psycopg.connect(dsn, autocommit=True) as c:
-            c.execute("SELECT pg_advisory_lock(hashtext('ucp-ddl'))")      # concurrent first starts (several workers)
-            try:
-                c.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")         # not race-free on its own, hence the lock
-                c.execute(f"SET search_path TO {schema}")
-                c.execute(ddl)
-            finally:
-                c.execute("SELECT pg_advisory_unlock(hashtext('ucp-ddl'))")
+            self._upgrade(c, component, steps)
+
+    def _applied(self, c, component) -> dict:
+        return {v: (d, b) for v, d, b in c.execute(f"SELECT version, digest, breaking FROM {self.schema}.schema_migrations WHERE component=%s",
+                                                   (component,)).fetchall()}
+
+    def _upgrade(self, c, component: str, steps: list[Step]) -> None:
+        exists = c.execute("SELECT to_regclass(%s)", (f"{self.schema}.schema_migrations",)).fetchone()[0]
+        applied = self._applied(c, component) if exists else {}
+        if not pending(component, applied, steps):                      # the usual start: nothing to do, no lock taken
+            return
+        # One process upgrades, the others wait. They ask again and again instead of queueing in the database: a queued statement
+        # keeps a snapshot open, which CREATE INDEX CONCURRENTLY waits for, so the two would wait for each other.
+        while not c.execute("SELECT pg_try_advisory_lock(hashtext('ucp-ddl'))").fetchone()[0]:
+            time.sleep(0.1)
+        try:
+            c.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")     # not race-free on its own, hence the lock
+            c.execute(f"SET search_path TO {self.schema}")
+            c.execute("CREATE TABLE IF NOT EXISTS schema_migrations(component TEXT, version INT, digest TEXT, breaking BOOLEAN, "
+                      "applied_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(component, version))")
+            for version, step in pending(component, self._applied(c, component), steps):
+                record = ("INSERT INTO schema_migrations(component, version, digest, breaking) VALUES(%s,%s,%s,%s)",
+                          (component, version, step.digest, step.breaking))
+                if step.online:
+                    for stmt in step.sql:
+                        c.execute(stmt)
+                    c.execute(*record)
+                else:
+                    with c.transaction():                               # the step and its record: both or neither
+                        for stmt in step.sql:
+                            c.execute(stmt)
+                        c.execute(*record)
+                log.info("database upgraded: %s to version %d", component, version)
+        finally:
+            c.execute("SELECT pg_advisory_unlock(hashtext('ucp-ddl'))")
 
     IDLE_CHECK_S = 5.0
 
@@ -66,7 +102,10 @@ class _Pg:
                 except psycopg.Error:
                     pass
         if c is None or c.closed or c.broken:
-            c = psycopg.connect(self.dsn, autocommit=True, options=f"-c search_path={self.schema}")
+            try:
+                c = psycopg.connect(self.dsn, autocommit=True, options=f"-c search_path={self.search_path}")
+            except psycopg.OperationalError as e:                    # down, failing over or out of connections; nothing was sent
+                raise Unavailable(f"the database accepts no connection: {str(e).strip()[-200:]}") from None
             self._local.conn = c
         self._local.used = now
         return c
@@ -83,9 +122,10 @@ class PostgresAggregateStore(AggregateStore):
         CREATE TABLE IF NOT EXISTS agg_outbox(seq BIGSERIAL PRIMARY KEY, id TEXT UNIQUE, tenant TEXT, sov TEXT, entry JSONB);
         CREATE INDEX IF NOT EXISTS agg_outbox_ctx ON agg_outbox(tenant, sov, seq);
     """
+    STEPS = [Step((DDL,)), Step(("CREATE INDEX CONCURRENTLY IF NOT EXISTS agg_versions_age ON agg_versions(tenant, sov, tx_ns)",), online=True)]
 
-    def __init__(self, dsn: str, schema: str = "ucp", placements: dict | None = None, clock=None):
-        self.pg = _Pg(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", placements: dict | None = None, clock=None, share: _Pg | None = None):
+        self.pg = _Pg(dsn, schema, "aggregates", self.STEPS, share)
         self._fault = None
         self._placements = placements or {"eu": "eu-west-a", "us": "us-east-a", "in": "in-south-a"}
         c = itertools.count(1_700_000_000_000_000_000, 1_000)
@@ -174,6 +214,27 @@ class PostgresAggregateStore(AggregateStore):
         if entry_ids:
             self.pg.conn.execute("DELETE FROM agg_outbox WHERE tenant=%s AND sov=%s AND id = ANY(%s)", (ctx.tenant, ctx.sovereign, list(entry_ids)))
 
+    def prune_versions(self, ctx, before_ns, limit=5000):
+        return self.pg.conn.execute(
+            "DELETE FROM agg_versions v USING (SELECT o.kind, o.uid, o.version FROM agg_versions o JOIN agg_versions n ON n.tenant=o.tenant AND "
+            "n.sov=o.sov AND n.kind=o.kind AND n.uid=o.uid AND n.version=o.version+1 WHERE o.tenant=%s AND o.sov=%s AND o.tx_ns<%s AND n.tx_ns<=%s "
+            "LIMIT %s) d WHERE v.tenant=%s AND v.sov=%s AND v.kind=d.kind AND v.uid=d.uid AND v.version=d.version",
+            (ctx.tenant, ctx.sovereign, before_ns, before_ns, limit, ctx.tenant, ctx.sovereign)).rowcount
+
+    def purge(self, ctx, kind, before_ns, limit=5000):
+        conn = self.pg.conn
+        which, args = ("l.deleted", ()) if kind is None else ("l.kind=%s", (kind,))
+        with conn.transaction():                     # rows someone is writing right now are not old; skip them
+            rows = conn.execute("SELECT l.kind, l.uid FROM agg_latest l JOIN agg_versions v ON v.tenant=l.tenant AND v.sov=l.sov AND v.kind=l.kind "
+                                f"AND v.uid=l.uid AND v.version=l.version WHERE l.tenant=%s AND l.sov=%s AND {which} AND v.tx_ns<%s LIMIT %s "
+                                "FOR UPDATE OF l SKIP LOCKED", (ctx.tenant, ctx.sovereign, *args, before_ns, limit)).fetchall()
+            if rows:
+                kinds, uids = [k for k, _ in rows], [u for _, u in rows]
+                for t in ("agg_latest", "agg_versions"):
+                    conn.execute(f"DELETE FROM {t} t USING unnest(%s::text[], %s::text[]) d(kind, uid) WHERE t.tenant=%s AND t.sov=%s AND "
+                                 "t.kind=d.kind AND t.uid=d.uid", (kinds, uids, ctx.tenant, ctx.sovereign))
+        return len(rows)
+
     def placement(self, ctx):
         return self._placements[ctx.sovereign]
 
@@ -197,9 +258,10 @@ class PostgresLedgerStore(LedgerStore):
         DROP TRIGGER IF EXISTS led_immutable ON led_records;
         CREATE TRIGGER led_immutable BEFORE UPDATE OR DELETE ON led_records FOR EACH ROW EXECUTE FUNCTION led_guard();
     """
+    STEPS = [Step((DDL,))]
 
-    def __init__(self, dsn: str, schema: str = "ucp"):
-        self.pg = _Pg(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", share: _Pg | None = None):
+        self.pg = _Pg(dsn, schema, "ledger", self.STEPS, share)
         self._fault = None
 
     def inject_fault(self, point):
@@ -219,7 +281,7 @@ class PostgresLedgerStore(LedgerStore):
             with conn.transaction():
                 conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{ctx.tenant}/{ctx.sovereign}/{segment}",))
                 pos, head = self._head(conn, ctx, segment)
-                if expected_prev_hash != head:
+                if expected_prev_hash is not None and expected_prev_hash != head:
                     raise Conflict("expected_prev_hash does not match head")
                 h = hashlib.sha256(head + data).digest()
                 conn.execute("INSERT INTO led_records VALUES(%s,%s,%s,%s,%s,%s,%s)", (ctx.tenant, ctx.sovereign, segment, pos + 1, bytes(data), head, h))
@@ -293,9 +355,10 @@ class PostgresGraphStore(GraphStore):
         CREATE INDEX IF NOT EXISTS grf_src ON grf_edges(tenant, sov, src, type);
         CREATE INDEX IF NOT EXISTS grf_id ON grf_edges(tenant, sov, edge_id) WHERE removed IS NULL;
     """
+    STEPS = [Step((DDL,))]
 
-    def __init__(self, dsn: str, schema: str = "ucp", lag: int = 0, max_fanout: int = 10_000, max_depth: int = 6):
-        self.pg = _Pg(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", lag: int = 0, max_fanout: int = 10_000, max_depth: int = 6, share: _Pg | None = None):
+        self.pg = _Pg(dsn, schema, "graph", self.STEPS, share)
         self._lag, self._max_fanout, self._max_depth = lag, max_fanout, max_depth
 
     def _write(self, conn, ctx, op, edge_id):
@@ -368,9 +431,10 @@ class PostgresWorkflowEngine(WorkflowEngine):
         CREATE TABLE IF NOT EXISTS wf_instances(id TEXT PRIMARY KEY, state TEXT, body JSONB);
         CREATE INDEX IF NOT EXISTS wf_runnable ON wf_instances(state) WHERE state IN ('RUNNING', 'WAITING');
     """
+    STEPS = [Step((DDL,))]
 
-    def __init__(self, dsn: str, activities: dict, schema: str = "ucp"):
-        self.pg = _Pg(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, activities: dict, schema: str = "ucp", share: _Pg | None = None):
+        self.pg = _Pg(dsn, schema, "workflow", self.STEPS, share)
         self.activities = activities
         self.crash_after_activity = None
 
@@ -509,9 +573,10 @@ class PostgresSearchIndex(SearchIndex):
         CREATE TABLE IF NOT EXISTS search_tokens(tenant TEXT, sov TEXT, coll TEXT, token TEXT COLLATE "C", doc TEXT,
             PRIMARY KEY(tenant, sov, coll, token, doc));
     """
+    STEPS = [Step((DDL,))]
 
-    def __init__(self, dsn: str, schema: str = "ucp"):
-        self.pg = _Pg(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", share: _Pg | None = None):
+        self.pg = _Pg(dsn, schema, "search", self.STEPS, share)
 
     def index(self, ctx, collection, doc_id, fields, classification, purposes):
         if classification == "SECRET":

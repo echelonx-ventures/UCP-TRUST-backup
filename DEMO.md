@@ -47,7 +47,7 @@ Same domain code, two independent product stacks: that is R-1's point.
 
 | Item | Show | Command |
 |---|---|---|
-| R-1 providers | The same 49 contract checks on the second-vendor stack, and 45 on the production stack | `.venv/bin/python conformance/infrastructure/run.py alt` (and `production`) |
+| R-1 providers | The same 52 contract checks on the second-vendor stack, and 48 on the production stack | `.venv/bin/python conformance/infrastructure/run.py alt` (and `production`) |
 | R-2 services | The governance services end to end | `cd modules && python3 -m unittest tests.test_governance_plus -v` |
 | R-3 test program | Load, chaos, red team and fairness with every number | `reports/test-program/REPORT.md` (regenerate: `python3 scripts/test_program.py`) |
 | R-4 legal review | The current package, the briefing, and how counsel signs | `review/out/legal/` (`00-README.md`, `04-questions.md`, `06-briefing.md`), `review/sign.py` |

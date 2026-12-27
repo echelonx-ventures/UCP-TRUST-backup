@@ -1,16 +1,18 @@
 """Tenancy (architecture §05.6, §06.10): tenants, the scope tree and authority ceilings."""
 from __future__ import annotations
 
+import re
+
 from ucp_contracts import Ctx
 
-from ..core.errors import GuardFailed, IllegalTransition, InvalidRequest, NotFound
+from ..core.errors import ConflictVersion, GuardFailed, IllegalTransition, InvalidRequest, NotFound
 from ..core.store import Call, Repository
 from ..core.util import local_id, new_uid
 
 NODE_TYPES = {"TENANT", "ORG", "OU", "ACCOUNT", "PROJECT", "ENVIRONMENT", "SITE", "BUILDING", "FLOOR", "ZONE"}   # spatial nodes: §21.1
 
-# Isolation tiers (§04 TEN.3.1, CCS-38). Chosen at tenant creation; a change is governed (propose → a second person
-# approves). Each tier states the guarantees a deployment must give a tenant at that tier, and the controls the
+# Isolation tiers (§04 TEN.3.1, CCS-38). Chosen at tenant creation; a change is governed: a tenant administrator asks for
+# it and the platform operator decides, because a tier is what the tenant pays for and what the operator must provide. Each tier states the guarantees a deployment must give a tenant at that tier, and the controls the
 # platform applies itself: the rate-limit multiplier on the tenant's token buckets, the quota envelope, and whether
 # the tenant's keys live in a dedicated key domain.
 TIERS = {
@@ -35,6 +37,8 @@ TIERS = {
            "guarantees": ["Dedicated control plane and data plane", "Data residency guarantees enforced by placement",
                           "Separate root of authority; air-gapped operation supported"]},
 }
+TIER_CACHE_NS = 30_000_000_000            # how long a process may go on using a tier another process changed
+OPERATOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{1,63}$")
 TIER_ORDER = {t: i for i, t in enumerate(("I1", "I2", "I3", "I4", "I5"))}
 
 
@@ -45,7 +49,7 @@ class TenancyService:
         self.tenants = Repository(store, "tenant", clock)
         self.scopes = Repository(store, "scope", clock)
         self.changes = Repository(store, "tier_change", clock)
-        self._tier_cache: dict = {}        # (tenant, sovereign) -> tier doc; invalidated by every tier write
+        self._tier_cache: dict = {}        # (tenant, sovereign) -> (tier doc, read at)
 
     @staticmethod
     def platform_call(sovereign: str) -> Call:
@@ -74,7 +78,20 @@ class TenancyService:
         tier = tier if tier is not None else self.tenant(sovereign, tid).get("isolation_tier", "I1")
         return f"kd-{sovereign}-{tid}" if TIERS[tier]["key_domain"] == "dedicated" else f"kd-{sovereign}"
 
-    # ---- tier transitions (governed: proposed by one administrator, approved by another) -----------------------------
+    # ---- tier transitions (governed: proposed by a tenant administrator, decided by the platform operator) -----------
+    @staticmethod
+    def operator_call(ctx: Ctx, operator: str) -> Call:
+        """A platform operator acting on a tenant. The platform key authenticates the operator's side; the name is what the
+        operator states, recorded so the tenant's evidence shows who decided."""
+        if not isinstance(operator, str) or not OPERATOR_RE.match(operator):
+            raise InvalidRequest("operator must name the person deciding (letters, digits, '.', '_', '@' or '-')")
+        return Call(ctx=ctx, actor=f"urn:ucp:system:{ctx.sovereign}:platform:operator:{operator}")
+
+    @staticmethod
+    def _need_operator(call: Call) -> None:
+        if not call.actor.startswith(f"urn:ucp:system:{call.ctx.sovereign}:platform:operator:"):
+            raise GuardFailed("only the platform operator can decide a tier change")
+
     def propose_tier(self, call: Call, tier: str, basis: str) -> dict:
         if tier not in TIERS:
             raise InvalidRequest(f"isolation tier must be one of {sorted(TIERS)}")
@@ -98,11 +115,10 @@ class TenancyService:
         return out
 
     def approve_tier(self, call: Call, uid: str) -> dict:
+        self._need_operator(call)
         d, v = self.changes.get(call, uid)
         if d["state"] != "PENDING":
             raise IllegalTransition(f"change is {d['state']}")
-        if call.actor == d["proposed_by"]:
-            raise GuardFailed("an isolation change needs a second person")
         doc = self.tenant(call.ctx.sovereign, call.ctx.tenant)
         if doc["isolation_tier"] != d["from_tier"]:
             self.changes.update(call, uid, v, {**d, "state": "SUPERSEDED"}, "tenancy.tier.superseded", {"change_ref": uid})
@@ -125,6 +141,7 @@ class TenancyService:
 
     def complete_rekey(self, call: Call, uid: str) -> dict:
         """Clears the re-key flag after the tenant's data has been re-encrypted under the new dedicated key domain."""
+        self._need_operator(call)
         d, v = self.changes.get(call, uid)
         if d["state"] != "APPROVED" or not d.get("pending_rekey"):
             raise InvalidRequest("this change is not awaiting a re-key")
@@ -136,21 +153,22 @@ class TenancyService:
     def _apply_tier(self, call: Call, tier: str, pending_rekey: bool = False) -> dict:
         pc = self.platform_call(call.ctx.sovereign)
         doc, v = self.tenants.get(pc, call.ctx.tenant)
-        cfg = self._tier_config(tier)
+        cfg, before = self._tier_config(tier), doc["isolation_tier"]
         doc["isolation_tier"] = tier
         doc["isolation"] = {**cfg, "pending_rekey": pending_rekey}
         self.tenants.update(pc, call.ctx.tenant, v, doc, "tenancy.tier.changed",
-                            {"from": doc.get("isolation_tier"), "to": tier})
+                            {"from": before, "to": tier})
         self._tier_cache.pop((call.ctx.tenant, call.ctx.sovereign), None)
         return doc
 
     def tier(self, call: Call) -> dict:
         """The effective isolation config, cached per tenant (read on the rate-limit path of every request)."""
         k = (call.ctx.tenant, call.ctx.sovereign)
-        t = self._tier_cache.get(k)
-        if t is None:
+        t, read_at = self._tier_cache.get(k, (None, 0))
+        now = self.clock.now()
+        if t is None or now - read_at > TIER_CACHE_NS:
             t = self.tenant(call.ctx.sovereign, call.ctx.tenant).get("isolation") or self._tier_config("I1")
-            self._tier_cache[k] = t
+            self._tier_cache[k] = (t, now)
         return t
 
     def pending_tier_changes(self, call: Call) -> list[dict]:
@@ -163,6 +181,47 @@ class TenancyService:
         doc["state"] = "ACTIVE"
         self.tenants.update(pc, tid, v, doc, "tenant.activated", {"root_admins": len(fields.get("root_admins", []))})
         return doc
+
+    def annotate(self, sovereign: str, tid: str, fields) -> dict:
+        """fields: a dict, or a function of the current record returning one."""
+        pc = self.platform_call(sovereign)
+        for _ in range(10):
+            doc, v = self.tenants.get(pc, tid)
+            new = fields(doc) if callable(fields) else fields
+            try:
+                self.tenants.update(pc, tid, v, {**doc, **new}, "tenant.annotated", {"fields": sorted(new)})
+                return {**doc, **new}
+            except ConflictVersion:
+                continue
+        raise ConflictVersion("the organization's record is changing too often; try again")
+
+    # ---- the operator's view and switch ----
+    def overview(self) -> list[dict]:
+        out = []
+        for sovereign in ("eu", "us", "in"):
+            pc = self.platform_call(sovereign)
+            for state in ("ACTIVE", "SUSPENDED", "PROVISIONING"):
+                for u in self.tenants.find(pc, "state", state):
+                    d = self.tenants.get(pc, u)[0]
+                    out.append({**{k: d.get(k) for k in ("tenant", "name", "sovereign", "state", "isolation_tier", "created_at", "suspension", "address")},
+                                "self_sign_up": "signup" in d})
+        return sorted(out, key=lambda d: d["created_at"])
+
+    def set_suspended(self, call: Call, suspended: bool, reason: str) -> dict:
+        """The operator's switch for abuse or non-payment: while suspended nobody and nothing in the tenant can sign in or call
+        the API, in any server process. Nothing is deleted."""
+        self._need_operator(call)
+        if not reason:
+            raise InvalidRequest("a reason is required")
+        pc = self.platform_call(call.ctx.sovereign)
+        doc, v = self.tenants.get(pc, call.ctx.tenant)
+        want, new = ("ACTIVE", "SUSPENDED") if suspended else ("SUSPENDED", "ACTIVE")
+        if doc["state"] != want:
+            raise IllegalTransition(f"the tenant is {doc['state']}")
+        doc.update(state=new, suspension={"reason": reason, "by": call.actor, "at": self.clock.now()} if suspended else None)
+        self.tenants.update(pc, call.ctx.tenant, v, doc, "tenant.suspended" if suspended else "tenant.reactivated",
+                            {"tenant_ref": call.ctx.tenant, "operator": call.actor}, evidence={"evidence_class": "GOVERNANCE"})
+        return {"tenant": doc["tenant"], "state": new}
 
     def tenant(self, sovereign: str, tid: str) -> dict:
         return self.tenants.get(self.platform_call(sovereign), tid)[0]

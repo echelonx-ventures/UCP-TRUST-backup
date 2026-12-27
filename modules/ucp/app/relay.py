@@ -10,17 +10,25 @@ Resilience (§29.4 chaos):
 - Evidence is appended at most once per outbox entry: if the process stopped after the append but before the
   acknowledgement, the relay finds the entry's outbox id at the ledger's tail and only acknowledges it.
 - With several server processes, one relays a tenant's outbox at a time: a short lease, taken with a compare-and-set on
-  the aggregate store, so two processes never append the same evidence. A process that dies holding it loses it after
-  LEASE_NS; the others carry on.
+  the aggregate store, so two processes never append the same evidence. A process that dies holding it loses it at once if
+  another one on the same machine notices (the operating system released the dead process's file lock), else after LEASE_NS.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import re
+import tempfile
 import threading
 import time
+import weakref
 from collections import deque
+
+try:
+    import fcntl
+except ImportError:                      # not on Windows
+    pass
 
 from ucp_contracts import Conflict, ContractError, Ctx, NotFound
 
@@ -35,6 +43,46 @@ LEASE_NS = 10_000_000_000
 TAIL = 500
 
 
+class _Alive:
+    """Shows other processes on this machine that this one still runs: a file it keeps locked. The operating system drops the
+    lock when the process ends, however it ends. Without a writable temporary directory, or on another machine, nothing can
+    be told and the lease simply runs out."""
+
+    @staticmethod
+    def path(instance: str) -> str:
+        return os.path.join(tempfile.gettempdir(), f"ucp-relay-{instance}.lock")
+
+    def __init__(self, instance: str):
+        self.file = None
+        try:
+            self.file = open(self.path(instance), "x")
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            weakref.finalize(self, _unlink, self.path(instance), os.getpid(), self.file)
+        except (OSError, NameError):
+            pass
+
+    @classmethod
+    def ended(cls, instance: str) -> bool:
+        if not re.fullmatch(r"[0-9a-f]{16}", str(instance)):
+            return False
+        try:
+            with open(cls.path(instance)) as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.unlink(cls.path(instance))
+                return True
+        except (OSError, NameError):                 # held (it runs), or no such file (unknown)
+            return False
+
+
+def _unlink(path: str, pid: int, file) -> None:
+    file.close()
+    if os.getpid() == pid:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 class OutboxRelay:
     def __init__(self, aggregates, evidence, stream):
         self.aggregates = aggregates
@@ -45,6 +93,7 @@ class OutboxRelay:
         self.on_relayed = None               # fn(kind, domain): metrics
         self.on_deferred = None              # fn(kind, reason): metrics
         self.instance = os.urandom(8).hex()      # this process, for the relay lease
+        self._alive: _Alive | None = None
         self.deferred_ctx: set = set()
         self._leases: dict = {}                  # tenant -> {"version", "renew_at"} while this process holds its lease
         self._locks: dict = {}                   # tenant -> lock: one relaying thread per tenant in this process
@@ -81,7 +130,9 @@ class OutboxRelay:
             doc, v = self.aggregates.load(ctx, "relay_lease", "outbox")
         except NotFound:
             doc, v = None, 0
-        if doc and doc["owner"] != self.instance and doc["until"] > now:
+        if self._alive is None:
+            self._alive = _Alive(self.instance)
+        if doc and doc["owner"] != self.instance and doc["until"] > now and not _Alive.ended(doc["owner"]):
             return None
         try:
             return self.aggregates.save(ctx, "relay_lease", "outbox", v, {"owner": self.instance, "until": now + LEASE_NS}, [])

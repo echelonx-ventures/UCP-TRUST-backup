@@ -9,8 +9,9 @@ What this is, and what it is not:
 - It is **not a data export**. Events carry structural facts only: event, category, severity, action, outcome, counts
   and references. No personal data, no client addresses, no tokens, no request bodies (§28.4). The scrubber enforces
   this on the way out, so a misconfigured upstream cannot receive more than it should.
-- It **never fails the request that produced the event**. Events are buffered in process and flushed in batches by a
-  scheduled job; a sink that is unreachable is counted and retried, never raised into a user's request path.
+- It **never fails or delays the request that produced the event**. Events are buffered in process and sent in batches by
+  a background thread of the same process (`run`, started by serve.py): the buffer is process memory, so a scheduled job
+  in another process cannot empty it. A sink that is unreachable is counted and retried, never raised into a request.
 
 Subscribed signals: denied and challenged decisions, authentication failures, break-glass and elevation use, rate-limit
 trips, breach workflow events, tokenized-value reveals, and fairness/legal-review events.
@@ -22,6 +23,8 @@ import json
 import threading
 import time
 from collections import deque
+
+from ucp_contracts import Ctx
 
 from ..core.util import new_uid
 
@@ -49,7 +52,9 @@ class SecurityEventExporter:
         self.sink, self.clock = sink, clock
         self.max_buffer, self.batch_size = max_buffer, batch_size
         self.min_severity = SEVERITY_ORDER[min_severity]
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()          # guards the buffer; held for moments, never while calling the sink
+        self._flushing = threading.Lock()      # one flush at a time, so batches leave in order and only once
+        self._batch_ready = threading.Event()
         self._buffer: deque = deque()
         self._dropped = 0
         self.exported = 0
@@ -82,8 +87,9 @@ class SecurityEventExporter:
                 self._buffer.popleft()       # under pressure, the oldest events go first; the ledger keeps them
                 self._dropped += 1
             self._buffer.append(event)
-            if len(self._buffer) >= self.batch_size:
-                self.flush(ctx)
+            full = len(self._buffer) >= self.batch_size
+        if full:
+            self._batch_ready.set()              # the background thread sends it; this is a user's request thread
 
     def _on_decision(self, request: dict, result: dict) -> None:
         outcome = result.get("outcome")
@@ -127,26 +133,64 @@ class SecurityEventExporter:
         with self._lock:
             return len(self._buffer)
 
-    def flush(self, ctx) -> int:
-        """Sends everything buffered for this tenant's sovereign domain. Returns how many were accepted."""
-        with self._lock:
-            if not self._buffer:
-                return 0
-            batch = list(self._buffer)
+    def flush(self, ctx=None) -> int:
+        """Sends everything buffered in this process, in batches, each to its own tenant's context. Stops at the first
+        failure and keeps what was not accepted, in order. Returns how many were accepted. (`ctx` is not needed: every
+        event carries its tenant.)"""
+        total = 0
+        with self._flushing:
+            for _ in range(self.pending() // self.batch_size + 1):      # what is there now; later events wait their turn
+                with self._lock:
+                    batch = [self._buffer.popleft() for _ in range(min(self.batch_size, len(self._buffer)))]
+                if not batch:
+                    break
+                unsent = []
+                for (tenant, sovereign), events in _by_tenant(batch).items():
+                    if unsent:                                           # an earlier tenant's export failed: keep the rest
+                        unsent += events
+                        continue
+                    n = self._export(Ctx(tenant, sovereign), events)
+                    total += n
+                    unsent += events[n:]
+                if unsent:
+                    with self._lock:
+                        self._buffer.extendleft(reversed(unsent))
+                        while len(self._buffer) > self.max_buffer:
+                            self._buffer.popleft()
+                            self._dropped += 1
+                    break
+        return total
+
+    def _export(self, ctx: Ctx, batch: list[dict]) -> int:
         events = [_scrub(e) for e in batch]
         try:
-            n = self.sink.export(ctx, events)
+            n = max(0, min(int(self.sink.export(ctx, events)), len(events)))
         except Exception:  # noqa: BLE001 — the SIEM is downstream of the platform, never the other way round
             self.export_failures += 1
             return 0
-        with self._lock:
-            for _ in range(min(n, len(self._buffer))):
-                self._buffer.popleft()
         self.exported += n
         for e in events[:n]:
             for fn in self.observers:
                 fn(e)
         return n
+
+    def run(self, stop: threading.Event, interval_s: float = 5.0) -> None:
+        """Background loop of a server process: flushes every `interval_s`, or sooner once a batch is ready. After a failed
+        export it waits the whole interval, so a dead SIEM is not hammered."""
+        failures = self.export_failures
+        while not stop.is_set():
+            if self.export_failures > failures:
+                failures = self.export_failures
+                stop.wait(interval_s)
+            else:
+                self._batch_ready.wait(interval_s)
+            self._batch_ready.clear()
+            if not stop.is_set():
+                self.flush()
+
+    def wake(self) -> None:
+        """Ends the current wait of `run` (shutdown)."""
+        self._batch_ready.set()
 
     def stats(self) -> dict:
         with self._lock:
@@ -154,9 +198,15 @@ class SecurityEventExporter:
                     "export_failures": self.export_failures}
 
 
+def _by_tenant(events: list[dict]) -> dict:
+    out: dict = {}
+    for e in events:
+        out.setdefault((e["tenant"], e["sovereign"]), []).append(e)
+    return out
+
+
 def _ctx_of(request: dict):
     """A decision request carries the calling context on its way through the observers."""
-    from ucp_contracts import Ctx
     ctx = request.get("ctx")
     if isinstance(ctx, Ctx):
         return ctx

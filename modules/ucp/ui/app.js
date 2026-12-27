@@ -45,7 +45,7 @@ function toast(text) {
   setTimeout(() => t.remove(), 3500);
 }
 
-const METHOD = { PASSWORD: "Password", TOTP: "Authenticator app", DEVICE_KEY: "Device key", PASSKEY: "Passkey" };
+const METHOD = { EXTERNAL: "Other service", PASSWORD: "Password", TOTP: "Authenticator app", DEVICE_KEY: "Device key", PASSKEY: "Passkey" };
 const humanize = (code) => (code ? String(code).charAt(0) + String(code).slice(1).toLowerCase().replace(/_/g, " ") : "—");
 function kindOf(type) {
   if (type.startsWith("PRN.HUM.")) return humanize(type.split(".").pop());
@@ -69,8 +69,10 @@ function errorBanner(err) {
 
 // ---------------------------------------------------------------------------------------------------------
 // session state
+const BRAND = { name: "UCP-TRUST", support_url: "" };        // set by the operator, read before the first render
 const S = {
   tenant: store.get("localStorage", "ucp.tenant") || "",
+  org: store.get("localStorage", "ucp.org") || "",
   email: store.get("localStorage", "ucp.email") || "",
   token: store.get("sessionStorage", "ucp.token"),
   session: JSON.parse(store.get("sessionStorage", "ucp.session") || "null"),
@@ -93,8 +95,8 @@ class ApiError extends Error {
   constructor(status, err) { super(err?.message || `HTTP ${status}`); Object.assign(this, err || {}); this.status = status; }
 }
 
-async function api(method, path, body, { retry = true, auth = true } = {}) {
-  const headers = { "X-Device-Id": S.deviceId };
+async function api(method, path, body, { retry = true, auth = true, headers: extra = {} } = {}) {
+  const headers = { "X-Device-Id": S.deviceId, ...extra };
   if (S.tenant) headers["X-Tenant"] = S.tenant;
   if (auth && S.token) headers.Authorization = `Bearer ${S.token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -105,7 +107,7 @@ async function api(method, path, body, { retry = true, auth = true } = {}) {
   const err = new ApiError(res.status, data.error);
   if (retry && err.code === "STEP_UP_REQUIRED" && (err.details?.challenge?.methods || []).includes("DEVICE_KEY")) {
     await stepUp(err.details.reasons);
-    return api(method, path, body, { retry: false, auth });
+    return api(method, path, body, { retry: false, auth, headers: extra });
   }
   if (auth && res.status === 401 && err.code === "UNAUTHENTICATED" && S.token) {
     saveSession(null, null);
@@ -327,6 +329,7 @@ const PAGES = {
   scopes: { title: "Scopes", group: "Administration", render: pageScopes },
   evidence: { title: "Evidence", group: "Administration", render: pageEvidence },
   customers: { title: "Customers", group: "Administration", render: pageCustomers },
+  administrators: { title: "Administrators", group: "Administration", render: pageAdministrators },
 };
 
 function route() {
@@ -346,13 +349,18 @@ let whoEl = null;
 async function render() {
   const { name, params } = route();
   if (name === "login") return renderLogin(params);
+  if (name === "find") return renderFind();
   if (name === "enroll") return renderEnroll(params);
   if (name === "register") return renderRegister(params);
+  if (name === "recover") return renderRecover(params);
+  if (name === "signup") return renderSignup(params);
+  if (name === "operator") return renderOperator(params);
+  if (name === "external") return renderExternal(params);
   if (!S.token) return go("login");
   const page = PAGES[name] || PAGES.home;
   const main = h("main", { class: "main", id: "main" });
   app.replaceChildren(shell(name, main));
-  document.title = `${page.title} · UCP-TRUST Console`;
+  document.title = `${page.title} · ${BRAND.name}`;
   main.append(h("div", { class: "top" }, h("h1", null, page.title), whoEl = h("div", { class: "who" })));
   renderWho();
   const body = h("div", { class: "stack" }, h("p", { class: "muted" }, "Loading…"));
@@ -379,12 +387,12 @@ function shell(current, main) {
   }
   return h("div", { class: "shell" },
     h("aside", { class: "side" },
-      h("div", { class: "brand" }, h("span", { class: "brand-mark", "aria-hidden": "true" }, "U"), "UCP-TRUST"),
+      h("div", { class: "brand" }, h("span", { class: "brand-mark", "aria-hidden": "true" }, BRAND.name.charAt(0).toUpperCase()), BRAND.name),
       h("nav", { class: "nav", "aria-label": "Main" }, Object.entries(groups).map(([g, items]) => [
         h("h3", null, g),
         items.map(([k, p]) => h("a", { href: `#${k}`, class: k === current ? "on" : "", "aria-current": k === current ? "page" : null },
           p.title, h("span", { id: `count-${k}` })))])),
-      h("div", { class: "muted mono foot" }, `tenant ${S.tenant}`)),
+      h("div", { class: "muted mono foot" }, S.org || `tenant ${S.tenant}`)),
     main);
 }
 
@@ -407,9 +415,9 @@ async function signOut() {
 // ---------------------------------------------------------------------------------------------------------
 // sign-in and enrollment
 function gate(title, sub, ...body) {
-  document.title = `${title} · UCP-TRUST Console`;
+  document.title = `${title} · ${BRAND.name}`;
   app.replaceChildren(h("div", { class: "gate" }, h("section", { class: "card" },
-    h("div", { class: "brand" }, h("span", { class: "brand-mark", "aria-hidden": "true" }, "U"), "UCP-TRUST"),
+    h("div", { class: "brand" }, h("span", { class: "brand-mark", "aria-hidden": "true" }, BRAND.name.charAt(0).toUpperCase()), BRAND.name),
     h("div", { class: "stack tight" }, h("h1", null, title), sub ? h("p", { class: "muted" }, sub) : null), ...body)));
 }
 
@@ -429,8 +437,32 @@ async function afterSignIn(params) {
   go("home");
 }
 
+/* People type their organization's address (acme) or its ID; everything behind the form works with the ID. */
+const orgIds = {};
+async function orgId(text) {
+  const v = text.trim().toLowerCase();
+  if (/^[0-9][0-9a-z]{25}$/.test(v)) { setOrg(""); return v; }
+  if (!orgIds[v]) orgIds[v] = (await api("GET", `/v1/sign-in/organizations/${encodeURIComponent(v)}`, undefined, { auth: false })).tenant;
+  setOrg(v);
+  return orgIds[v];
+}
+function setOrg(address) { S.org = address; store.set("localStorage", "ucp.org", address || null); }
+const orgField = () => ({ name: "tenant", label: "Organization", value: S.org || S.tenant, required: true, autocomplete: "organization", hint: "Its address, such as acme, or its ID" });
+
+/* The mail lists the organizations; the page says the same thing for every address. */
+function renderFind() {
+  const back = h("p", { class: "muted" }, h("a", { href: "#login" }, "Back to sign-in"));
+  gate("Find your organization", "Enter your email and we'll send you a list of the organizations where you have an account.", formOf([
+    { name: "email", label: "Email", type: "email", value: S.email, required: true, autocomplete: "email" }], "Send me the list", async (v) => {
+    await api("POST", "/v1/auth/find-organization", { email: v.email }, { auth: false });
+    gate("Check your email", `If ${v.email} has an account here, we sent a link for each organization.`, h("p", { class: "muted" }, "Nothing there? Check the spam folder, or ask your administrator."), back);
+  }), back);
+}
+
 async function renderLogin(params) {
-  if (params.tenant) S.tenant = params.tenant;
+  if (params.tenant) { S.tenant = params.tenant; setOrg(""); }
+  let orgProblem = null;
+  if (params.org) try { S.tenant = await orgId(params.org); } catch (ex) { orgProblem = ex.message; }
   if (S.token && safeNext(params.next, S.tenant)) {
     try { return await afterSignIn(params); } catch { saveSession(null, null); }
   }
@@ -438,13 +470,13 @@ async function renderLogin(params) {
   const deviceBtn = h("button", { class: "btn", type: "button", hidden: true }, "Sign in with this device");
   const passkeyBtn = h("button", { class: "btn", type: "button", id: "passkey-signin", hidden: !passkeysSupported() }, "Sign in with a passkey");
   const f = formOf([
-    { name: "tenant", label: "Organization ID", value: S.tenant, required: true, autocomplete: "organization" },
+    orgField(),
     { name: "email", label: "Email", type: "email", value: S.email, required: true, autocomplete: "username" },
     { name: "password", label: "Password", type: "password", required: true, autocomplete: "current-password" },
     { name: "totp", label: "Authenticator code", inputmode: "numeric", placeholder: "6 digits", autocomplete: "one-time-code",
       hint: "Leave empty to sign in with the password alone (some actions will ask for more)" },
   ], "Sign in", async (v) => {
-    setIdentity(v.tenant, v.email);
+    setIdentity(await orgId(v.tenant), v.email);
     const body = { username: v.email, password: v.password };
     if (v.totp) body.totp = v.totp;
     const s = await api("POST", "/v1/auth/login", body, { auth: false });
@@ -453,7 +485,7 @@ async function renderLogin(params) {
   }, { extra: [deviceBtn, passkeyBtn] });
   const refreshDevice = async () => {
     const t = f.inputs.tenant.value.trim(), e = f.inputs.email.value.trim();
-    deviceBtn.hidden = !(t && e && await loadKey(t, e));
+    deviceBtn.hidden = !(t && e && await loadKey(await orgId(t).catch(() => ""), e));
   };
   f.inputs.tenant.addEventListener("change", refreshDevice);
   f.inputs.email.addEventListener("change", refreshDevice);
@@ -461,7 +493,7 @@ async function renderLogin(params) {
   deviceBtn.addEventListener("click", async () => {
     deviceBtn.disabled = true;
     try {
-      setIdentity(f.inputs.tenant.value.trim(), f.inputs.email.value.trim());
+      setIdentity(await orgId(f.inputs.tenant.value), f.inputs.email.value.trim());
       const s = await api("POST", "/v1/auth/device/login", await deviceSignature(S.email), { auth: false });
       saveSession(s.token, s);
       await afterSignIn(params);
@@ -470,8 +502,8 @@ async function renderLogin(params) {
   passkeyBtn.addEventListener("click", async () => {
     passkeyBtn.disabled = true;
     try {
-      const t = f.inputs.tenant.value.trim();
-      if (!t) throw new ApiError(400, { message: "Enter your organization ID first" });
+      if (!f.inputs.tenant.value.trim()) throw new ApiError(400, { message: "Enter your organization first" });
+      const t = await orgId(f.inputs.tenant.value);
       S.tenant = t;
       store.set("localStorage", "ucp.tenant", t);
       const s = await passkeyAssertion("/v1/auth/webauthn/login", { auth: false });
@@ -479,10 +511,33 @@ async function renderLogin(params) {
       await afterSignIn(params);
     } catch (ex) { toast(ex.message); } finally { passkeyBtn.disabled = false; }
   });
+  const company = h("span");
+  if (!params.next) api("GET", "/v1/signups/settings", undefined, { auth: false }).then((s) => {
+    if (s.enabled) company.append(" New organization? ", h("a", { href: "#signup" }, "Create one"), ".");
+  }).catch(() => { /* the link is optional */ });
+  const others = h("div", { class: "row" });
+  const showOthers = async () => {
+    others.replaceChildren();
+    if (!f.inputs.tenant.value.trim()) return;
+    try {
+      const t = await orgId(f.inputs.tenant.value);
+      const tenantWas = S.tenant; S.tenant = t;
+      const { external } = await api("GET", "/v1/auth/options", undefined, { auth: false });
+      if (!external.length) { S.tenant = tenantWas; return; }
+      others.replaceChildren(...external.map((x) => h("button", { class: "btn", type: "button", onclick: () => {
+        store.set("sessionStorage", "ucp.next", params.next || null);
+        location.assign(`/v1/auth/external/start?${new URLSearchParams({ tenant: t, provider: x.uid })}`);
+      } }, `Continue with ${x.name}`)));
+    } catch { /* unknown organization: the form says so */ }
+  };
+  f.inputs.tenant.addEventListener("change", showOthers);
+  showOthers();
+  if (BRAND.support_url) company.append(" ", h("a", { href: BRAND.support_url, rel: "noopener noreferrer" }, "Get help"), ".");
   gate("Sign in", app_ || "Use the account your organization set up for you.",
-    params.notice ? h("div", { class: "banner info" }, params.notice) : null, f,
-    h("p", { class: "muted" }, "First time here? ", h("a", { href: "#enroll" }, "Set up your account with an enrollment code"),
-      " or ", h("a", { href: `#register${S.tenant ? "?tenant=" + encodeURIComponent(S.tenant) : ""}` }, "create a customer account"), "."));
+    params.notice ? h("div", { class: "banner info" }, params.notice) : null, orgProblem ? h("div", { class: "banner warn" }, orgProblem) : null, f, others,
+    h("p", { class: "muted" }, h("a", { href: "#find" }, "Find my organization"), ". First time here? ", h("a", { href: "#enroll" }, "Set up your account with an enrollment code"),
+      ", ", h("a", { href: `#recover${S.tenant ? "?tenant=" + encodeURIComponent(S.tenant) : ""}` }, "reset a forgotten password"),
+      " or ", h("a", { href: `#register${S.tenant ? "?tenant=" + encodeURIComponent(S.tenant) : ""}` }, "create a customer account"), ".", company));
 }
 
 function setIdentity(tenant, email) {
@@ -492,18 +547,86 @@ function setIdentity(tenant, email) {
   store.set("localStorage", "ucp.email", email);
 }
 
-function renderEnroll() {
+/* A new organization: details → link by email → the founder sets up their sign-in. */
+async function renderSignup(params) {
+  const back = h("p", { class: "muted" }, h("a", { href: "#login" }, "Back to sign-in"));
+  if (params.code) {
+    history.replaceState(null, "", "#signup");
+    const f = formOf([], "Create my organization", async () => {
+      const r = await api("POST", "/v1/signups/confirm", { code: params.code }, { auth: false });
+      saveSession(null, null);
+      go("enroll", { tenant: r.tenant, email: r.email, code: r.enrollment_code });
+    });
+    return gate("Your email is confirmed", "One click creates your organization. Then you set up how you sign in.", f, back);
+  }
+  let s;
+  try { s = await api("GET", "/v1/signups/settings", undefined, { auth: false }); } catch (ex) { return gate("Create an organization", null, errorBanner(ex), back); }
+  if (!s.enabled) return gate("Create an organization", null, h("div", { class: "banner warn" }, "Sign-up is not open on this server."), back);
+  const terms = h("input", { type: "checkbox", id: "accept-terms" });
+  const f = formOf([
+    { name: "company", label: "Organization name", required: true, autocomplete: "organization" },
+    { name: "name", label: "Your name", required: true, autocomplete: "name" },
+    { name: "email", label: "Your work email", type: "email", required: true, autocomplete: "email" },
+    { name: "region", label: "Privacy rules", type: "select", required: true, options: s.regions.map((r) => ({ value: r.code, label: r.name })),
+      hint: "Which country's rules apply by default. This does not decide where data is stored." },
+    { name: "colleague_name", label: "Second administrator's name", required: true },
+    { name: "colleague_email", label: "Second administrator's email", type: "email", required: true,
+      hint: "A colleague who can help if you lose access. We email them only after you confirm your address." },
+  ], "Continue", async (v) => {
+    if (!terms.checked) throw new ApiError(400, { message: "Please accept the terms first" });
+    await api("POST", "/v1/signups", { ...v, accept_terms: true }, { auth: false });
+    gate("Check your email", `We sent a link to ${v.email}. Open it within 24 hours to create ${v.company}.`,
+      h("p", { class: "muted" }, "Nothing there? Check the spam folder."), back);
+  });
+  f.lastElementChild.before(h("label", { class: "check" }, terms, h("span", null, "I accept the ", h("a", { href: s.terms_url, target: "_blank", rel: "noopener noreferrer" }, "terms"), ".")));
+  gate("Create an organization", "For companies and teams.", f, back);
+}
+
+/* Forgotten password: ask for a link by email; the link comes back here with a code. */
+function renderRecover(params) {
+  if (params.tenant) S.tenant = params.tenant;
+  const back = h("p", { class: "muted" }, h("a", { href: "#login" }, "Back to sign-in"));
+  if (!params.code) {
+    const f = formOf([
+      orgField(),
+      { name: "email", label: "Email", type: "email", value: S.email, required: true, autocomplete: "username" },
+    ], "Send me a link", async (v) => {
+      setIdentity(await orgId(v.tenant), v.email);
+      await api("POST", "/v1/auth/password-reset", { email: v.email }, { auth: false });
+      gate("Check your email", `If ${v.email} has an account with a password, we sent a link to choose a new one. It works for 30 minutes.`,
+        h("p", { class: "muted" }, "Nothing there? Check the spam folder, or ask your administrator to reset your sign-in."), back);
+    });
+    return gate("Reset your password", "We'll email you a link to choose a new password.", f, back);
+  }
+  history.replaceState(null, "", "#recover");              // the code should not stay in the address bar or the history
+  const f = formOf([
+    { name: "password", label: "New password", type: "password", required: true, autocomplete: "new-password", hint: "At least 12 characters; a few unrelated words work well" },
+    { name: "confirm", label: "Repeat password", type: "password", required: true, autocomplete: "new-password" },
+    { name: "totp", label: "Authenticator code", inputmode: "numeric", autocomplete: "one-time-code", hint: "Only if you use an authenticator app" },
+  ], "Set new password", async (v) => {
+    if (v.password !== v.confirm) throw new ApiError(400, { message: "The two passwords differ" });
+    await api("POST", "/v1/auth/password-reset/confirm", { code: params.code, password: v.password, ...(v.totp ? { totp: v.totp.trim() } : {}) }, { auth: false });
+    saveSession(null, null);
+    go("login", { notice: "Your password was changed. Sign in." });
+  });
+  gate("Choose a new password", "You will be signed out everywhere.", f, back);
+}
+
+function renderEnroll(params = {}) {
+  if (params.tenant) { S.tenant = params.tenant; setOrg(""); }
+  if (params.email) S.email = params.email;
+  if (params.code) history.replaceState(null, "", "#enroll");
   const steps = (n) => h("div", { class: "steps", "aria-label": `Step ${n} of 3` }, [1, 2, 3].map((i) => h("span", { class: i <= n ? "on" : "" })));
   const f = formOf([
-    { name: "tenant", label: "Organization ID", value: S.tenant, required: true },
+    orgField(),
     { name: "email", label: "Work email", type: "email", value: S.email, required: true, autocomplete: "username" },
-    { name: "code", label: "Enrollment code", required: true, hint: "From your administrator or the joiner email" },
+    { name: "code", label: "Enrollment code", value: params.code || "", required: true, hint: "From your administrator or an email" },
     { name: "password", label: "New password", type: "password", required: true, autocomplete: "new-password",
       hint: "At least 12 characters; a few unrelated words work well" },
     { name: "confirm", label: "Repeat password", type: "password", required: true, autocomplete: "new-password" },
   ], "Set password", async (v) => {
     if (v.password !== v.confirm) throw new ApiError(400, { message: "The two passwords differ" });
-    setIdentity(v.tenant, v.email);
+    setIdentity(await orgId(v.tenant), v.email);
     await api("POST", "/v1/auth/enroll/password", { enrollment_code: v.code, password: v.password }, { auth: false });
     const t = await api("POST", "/v1/auth/enroll/totp", { enrollment_code: v.code }, { auth: false });
     totpStep(v.code, t);
@@ -512,7 +635,7 @@ function renderEnroll() {
     h("p", { class: "muted" }, h("a", { href: "#login" }, "Back to sign-in")));
 
   function totpStep(code, t) {
-    const uri = `otpauth://totp/UCP-TRUST:${encodeURIComponent(S.email)}?secret=${t.secret_base32}&issuer=UCP-TRUST&period=${t.period}&digits=${t.digits}&algorithm=${t.algorithm}`;
+    const uri = `otpauth://totp/${encodeURIComponent(BRAND.name)}:${encodeURIComponent(S.email)}?secret=${t.secret_base32}&issuer=${encodeURIComponent(BRAND.name)}&period=${t.period}&digits=${t.digits}&algorithm=${t.algorithm}`;
     gate("Add an authenticator", "Add this key to your authenticator app (enter it manually, or paste the link into apps that accept one).",
       steps(2), h("div", { class: "field" }, h("span", null, "Setup key"), h("div", { class: "secret", id: "totp-secret" }, t.secret_base32)),
       h("details", null, h("summary", null, "Setup link"), h("div", { class: "secret" }, uri)),
@@ -557,33 +680,114 @@ async function scopeNames() {
   } catch { return {}; }
 }
 
+/* A customer with only a password adds a first second factor: a code to their verified email, then an app or a passkey. */
+function secondFactorCard() {
+  const box = h("div", { class: "stack tight" });
+  const done = (text) => { toast(text); render(); };
+  const start = () => box.replaceChildren(
+    h("p", { class: "muted" }, "Your account is protected by a password only. Add a second step so a stolen password is not enough to sign in."),
+    h("div", { class: "row" }, act("Add a second step", async () => {
+      await api("POST", "/v1/auth/second-factor/code", {});
+      box.replaceChildren(h("p", { class: "muted" }, `We sent a 6-digit code to ${S.email}.`), formOf([
+        { name: "code", label: "Code from your email", required: true, inputmode: "numeric", autocomplete: "one-time-code" },
+      ], "Continue", async (v) => choose((await api("POST", "/v1/auth/second-factor/confirm", { code: v.code.trim() })).enrollment_code)));
+    }, "primary")));
+  const choose = (code) => box.replaceChildren(h("p", { class: "muted" }, "Choose how you want to confirm it's you."), h("div", { class: "row" },
+    act("Use an authenticator app", async () => {
+      const t = await api("POST", "/v1/auth/enroll/totp", { enrollment_code: code }, { auth: false });
+      box.replaceChildren(h("p", { class: "muted" }, "Add this key to your authenticator app, then enter the code it shows."),
+        h("div", { class: "field" }, h("span", null, "Setup key"), h("div", { class: "secret", id: "totp-secret" }, t.secret_base32)),
+        formOf([{ name: "totp", label: "Authenticator code", required: true, inputmode: "numeric", autocomplete: "one-time-code" }], "Finish", async (v) => {
+          const r = await api("POST", "/v1/auth/step-up/totp", { code: v.totp.trim() }, { retry: false });
+          saveSession(S.token, { ...S.session, aal: r.aal, phishing_resistant: r.phishing_resistant });
+          done("Second step added");
+        }));
+    }, "primary"),
+    passkeysSupported() ? act("Use a passkey", async () => { await createPasskey(code); done("Passkey added"); }) : null));
+  start();
+  return card("Second step", null, box);
+}
+
+/* With a two-factor session the password can be changed directly. */
+async function changePassword() {
+  const dlg = h("dialog");
+  const close = () => { dlg.close(); dlg.remove(); };
+  dlg.append(h("h2", null, "Change password"), formOf([
+    { name: "password", label: "New password", type: "password", required: true, autocomplete: "new-password", hint: "At least 12 characters" },
+    { name: "confirm", label: "Repeat password", type: "password", required: true, autocomplete: "new-password" },
+  ], "Change password", async (v) => {
+    if (v.password !== v.confirm) throw new ApiError(400, { message: "The two passwords differ" });
+    await api("POST", "/v1/auth/enroll/password", { password: v.password });
+    close();
+    toast("Password changed");
+  }, { extra: [h("button", { class: "btn", type: "button", onclick: close }, "Cancel")] }));
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
+/* A customer moves the account to another address: prove who you are, then enter the code sent to the new address. */
+async function changeEmail(passwordOnly) {
+  const dlg = h("dialog"), body = h("div");
+  const close = () => { dlg.close(); dlg.remove(); };
+  const cancel = () => h("button", { class: "btn", type: "button", onclick: close }, "Cancel");
+  body.append(formOf([{ name: "email", label: "New email", type: "email", required: true, autocomplete: "email" },
+    ...(passwordOnly ? [{ name: "password", label: "Your password", type: "password", autocomplete: "current-password" }] : [])], "Send a code", async (v) => {
+    await api("POST", "/v1/me/email", v);
+    body.replaceChildren(h("p", { class: "muted" }, `We sent a 6-digit code to ${v.email}.`), formOf([
+      { name: "code", label: "Code from the new address", required: true, inputmode: "numeric", autocomplete: "one-time-code" }], "Change my email", async (c) => {
+      const r = await api("POST", "/v1/me/email/confirm", { code: c.code });
+      const key = await loadKey(S.tenant, S.email);              // this browser's device key is filed under the address
+      if (key) await idb("readwrite", (s) => { s.delete(keyName(S.tenant, S.email)); return s.put(key, keyName(S.tenant, r.email)); });
+      setIdentity(S.tenant, r.email);
+      close(); toast("Your email address was changed"); render();
+    }, { extra: [cancel()] }));
+  }, { extra: [cancel()] }));
+  dlg.append(h("h2", null, "Change email address"), body);
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
 async function pageHome() {
   const me = S.me = await api("GET", "/v1/me");
   const names = await scopeNames();
   const hasKey = !!(await loadKey(S.tenant, S.email));
   const s = S.session || {};
-  return h("div", { class: "stack" },
+  // last_used_at is empty for an authenticator app whose set-up was never finished
+  const [{ external }, idc] = await Promise.all([api("GET", "/v1/auth/options"), api("GET", "/v1/me/identity-check").catch(() => ({ available: false }))]);
+  const IDC = { DETERMINED: "Your identity is confirmed.", FAILED: "The last check did not succeed. You can try again.", COLLECTING: "The check is not finished yet.", EXPIRED: "Your confirmation has expired." };
+  const strong = me.authenticators.some((a) => a.method === "PASSKEY" || a.method === "DEVICE_KEY" || (a.method === "TOTP" && a.last_used_at));
+  const passwordOnly = me.type.startsWith("PRN.HUM.CUS.") && !strong;
+  return h("div", { class: "stack" }, passwordOnly ? secondFactorCard() : null,
     h("div", { class: "grid2" },
       card("Profile", stateBadge(me.state), h("dl", { class: "kv" },
         h("dt", null, "Name"), h("dd", null, me.display_name),
         Object.entries(me.attributes).flatMap(([k, v]) => v == null ? [] : [h("dt", null, humanize(k)), h("dd", null, String(v))]),
-        h("dt", null, "Principal"), h("dd", { class: "mono" }, me.principal))),
+        h("dt", null, "Principal"), h("dd", { class: "mono" }, me.principal)),
+        me.type.startsWith("PRN.HUM.CUS.") ? h("div", { class: "row" }, act("Change email address", () => changeEmail(!strong))) : null),
       card("This session", null, h("dl", { class: "kv" },
         h("dt", null, "Assurance"), h("dd", null, s.aal || "—"),
         h("dt", null, "Phishing-resistant"), h("dd", null, s.phishing_resistant ? "yes" : "no"),
         h("dt", null, "Device key here"), h("dd", null, hasKey ? "yes" : "no")),
       h("div", { class: "row" },
         hasKey || me.authenticators.some((x) => x.method === "PASSKEY") ? act("Verify it's you", () => stepUp()) : null,
-        hasKey ? null : act("Add a device key to this browser", async () => {
+        hasKey || passwordOnly ? null : act("Add a device key to this browser", async () => {
           await createDeviceKey(S.tenant, S.email); toast("Device key added"); render();
         }),
-        passkeysSupported() ? act("Add a passkey", async () => { const r = await createPasskey(); toast(`Passkey added (${r.max_aal})`); render(); }, "primary") : null))),
+        passkeysSupported() && !passwordOnly ? act("Add a passkey", async () => { const r = await createPasskey(); toast(`Passkey added (${r.max_aal})`); render(); }, "primary") : null))),
     card("Your access", h("a", { href: "#request" }, "Request more"),
       table([["Role", (r) => r.role], ["Scope", (r) => names[r.scope] || short(r.scope)], ["Granted by", (r) => r.source.replace(/_/g, " ").toLowerCase()],
         ["Until", (r) => (r.valid_until ? when(r.valid_until) : "no end date")]], me.roles, { empty: "You have no roles yet." })),
-    card("Sign-in methods", null,
-      table([["Method", (a) => METHOD[a.method] || humanize(a.method)], ["Strength", (a) => humanize(a.tier)], ["Added", (a) => when(a.created_at)], ["Last used", (a) => when(a.last_used_at)]],
-        me.authenticators)));
+    card("Sign-in methods", passwordOnly || s.aal === "AAL1" ? h("a", { href: `#recover?tenant=${encodeURIComponent(S.tenant)}` }, "Change password by email")
+      : act("Change password", changePassword),
+      table([["Method", (a) => a.label && a.method === "EXTERNAL" ? a.label : METHOD[a.method] || humanize(a.method)], ["Strength", (a) => humanize(a.tier)], ["Added", (a) => when(a.created_at)], ["Last used", (a) => when(a.last_used_at)],
+        ["", (a) => (a.method === "EXTERNAL" ? act("Remove", async () => { await api("POST", `/v1/me/external/${encodeURIComponent(a.uid)}/remove`, {}); toast("Removed"); render(); }) : "")]],
+        me.authenticators),
+      external.filter((x) => !me.authenticators.some((a) => a.method === "EXTERNAL" && a.label === x.name)).length ? h("div", { class: "row" }, external.filter((x) => !me.authenticators.some((a) => a.method === "EXTERNAL" && a.label === x.name))
+        .map((x) => act(`Connect ${x.name}`, async () => { const r = await api("POST", "/v1/auth/external/link", { provider: x.uid }); location.assign(r.url); }))) : null),
+    idc.available || idc.state ? card("Identity check", idc.state ? stateBadge(idc.state) : null, h("p", { class: "muted" }, IDC[idc.state] || "Confirm who you are with an ID document on a partner's page."),
+      idc.state !== "DETERMINED" && idc.available ? h("div", { class: "row" }, act(idc.url ? "Continue the check" : "Confirm my identity", async () => {
+        location.assign(idc.url || (await api("POST", "/v1/me/identity-check", {})).url);
+      }, "primary")) : null) : null);
 }
 
 async function pageApprovals() {
@@ -690,16 +894,89 @@ async function pageDirectory(params) {
           toast(`Revoked ${out.revoked} grant(s)`);
           showDetail(p);
         }, "danger")]], roles, { empty: "No roles." }),
-      h("h3", null, "Assign a role"), assign));
+      h("h3", null, "Assign a role"), assign,
+      p.type.startsWith("PRN.HUM.") && p.uid !== S.me?.principal ? [h("h3", null, "Lost access"),
+        h("p", { class: "muted" }, "Ends every session and sign-in method of this person and emails them a code to set up again. You will not see the code. "
+          + "For an administrator, a second administrator has to approve."),
+        formOf([{ name: "reason", label: "Reason", required: true, placeholder: "e.g. lost phone, identity checked by video call" },
+          { name: "new_email", label: "New email address", type: "email", hint: "Only if they lost their mailbox. Always needs a second administrator" }], "Reset sign-in", async (v) => {
+          if (!await confirmDialog("Reset this person's sign-in?", `${p.display_name} is signed out everywhere and must set up again.`, "Reset")) return;
+          const r = await api("POST", `/v1/principals/${encodeURIComponent(p.uid)}/sign-in-reset`, { reason: v.reason, ...(v.new_email ? { new_email: v.new_email } : {}) });
+          toast(r.state === "DONE" ? "Reset; the new code was emailed" : "Waiting for a second administrator");
+          await showResets();
+        })] : null,
+      p.type.startsWith("PRN.HUM.WRK.") && p.uid !== S.me?.principal && p.state !== "DEACTIVATED" ? [h("h3", null, "Left the organization"),
+        formOf([{ name: "reason", label: "Why they are leaving", required: true }], "Remove", async (v) => {
+          if (!await confirmDialog("Remove this person?", `${p.display_name} loses all access immediately, everywhere.`, "Remove")) return;
+          await api("POST", `/v1/people/${encodeURIComponent(p.uid)}/remove`, { reason: v.reason });
+          toast(`${p.display_name} was removed`);
+          detail.replaceChildren();
+          await search(q.value);
+        })] : null));
+  };
+  const invite = h("details", null, h("summary", null, "Invite a person"), formOf([
+    { name: "name", label: "Name", required: true },
+    { name: "email", label: "Work email", type: "email", required: true },
+    { name: "department", label: "Department", required: true, hint: "Decides the access they get from the start" },
+  ], "Send invitation", async (v, form) => {
+    const r = await api("POST", "/v1/people", v);
+    toast(r.emailed ? `Invitation sent to ${v.email}` : "Added; the email is delayed and will be retried");
+    form.reset();
+    await search(q.value);
+  }));
+  const resets = h("div");
+  const showResets = async () => {
+    const { pending } = await api("GET", "/v1/sign-in-resets");
+    const op = (r, verb, done) => act(verb === "approve" ? "Approve" : "Reject", async () => {
+      await api("POST", `/v1/sign-in-resets/${encodeURIComponent(r.uid)}/${verb}`, {});
+      toast(done);
+      await showResets();
+    }, verb === "approve" ? "primary" : "");
+    resets.replaceChildren(pending.length ? card("Sign-in resets waiting for a second administrator", null,
+      table([["Person", (r) => r.name], ["Reason", (r) => r.reason], ["New email", (r) => r.new_email || "—"], ["Requested", (r) => when(r.requested_at)],
+        ["", (r) => [op(r, "approve", "Reset; the new code was emailed"), op(r, "reject", "Rejected")]]], pending)) : "");
   };
   const q = h("input", { type: "search", placeholder: "Search by name or email", "aria-label": "Search people" });
   let timer;
   q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => search(q.value), 250); });
   machines.addEventListener("change", () => search(q.value));
   await search("");
-  return h("div", { class: "stack" },
-    h("p", { class: "muted" }, "People arrive from the HR system (joiners, movers and leavers). Here you can see and adjust their access."),
+  await showResets();
+  return h("div", { class: "stack" }, resets,
+    h("p", { class: "muted" }, "People arrive from the HR system (joiners, movers and leavers) or by invitation. Here you can see and adjust their access."), invite,
     h("div", { class: "spread" }, q, h("label", { class: "check" }, machines, "Include service accounts")), results, detail);
+}
+
+async function pageAdministrators() {
+  const [{ administrators, pending }, org] = await Promise.all([api("GET", "/v1/administrators"), api("GET", "/v1/organization")]);
+  const propose = async (principal, change, reason) => {
+    await api("POST", "/v1/administrators/changes", { principal, change, reason });
+    toast("Waiting for another administrator"); render();
+  };
+  const reason = (text) => new Promise((resolve) => {
+    const dlg = h("dialog"), end = (x) => { dlg.close(); dlg.remove(); resolve(x); };
+    dlg.append(h("h2", null, text), formOf([{ name: "reason", label: "Reason", required: true }], "Continue", async (v) => end(v.reason),
+      { extra: [h("button", { class: "btn", type: "button", onclick: () => end(null) }, "Cancel")] }));
+    dlg.addEventListener("cancel", () => end(null));
+    document.body.append(dlg); dlg.showModal();
+  });
+  const decide = (d, verb, done) => act(verb === "approve" ? "Approve" : "Reject", async () => {
+    await api("POST", `/v1/administrators/changes/${encodeURIComponent(d.uid)}/${verb}`, {}); toast(done); render();
+  }, verb === "approve" ? "primary" : "");
+  return h("div", { class: "stack" },
+    pending.length ? card("Waiting for another administrator", null, table([["Change", (d) => (d.make ? `Make ${d.name} an administrator` : `${d.name} stops being an administrator`)], ["Reason", (d) => d.reason],
+      ["Asked by", (d) => d.requested_by_name || short(d.requested_by)], ["When", (d) => when(d.requested_at)],
+      ["", (d) => h("div", { class: "row" }, d.requested_by === S.me.principal || d.principal === S.me.principal ? null : decide(d, "approve", "Approved"), decide(d, "reject", "Rejected"))]], pending)) : null,
+    card("Administrators", null, h("p", { class: "muted" }, "Every change needs a second administrator, and at least two always remain. Roles someone gave to other people stay when they stop being an administrator."),
+      table([["Name", (a) => a.name], ["Email", (a) => a.email || "—"], ["Rights", (a) => (a.full ? "Everything" : a.actions.join(", "))], ["Since", (a) => when(a.since)], ["State", (a) => stateBadge(a.state)],
+        ["", (a) => act("Remove", async () => { const why = await reason(`${a.name} stops being an administrator`); if (why) await propose(a.principal, "REMOVE", why); }, "danger")]], administrators)),
+    card("Make someone an administrator", null, formOf([{ name: "email", label: "Their work email", type: "email", required: true, hint: "Invite them under People first" }, { name: "reason", label: "Reason", required: true }],
+      "Ask for approval", async (v) => propose(await resolveEmail(v.email), "ADD", v.reason))),
+    card("Sign-in address", null, h("p", { class: "muted" }, "What people type instead of the organization ID. Earlier addresses keep working."),
+      org.link ? h("div", { class: "secret", id: "org-link" }, org.link) : null,
+      formOf([{ name: "address", label: "Address", value: org.address || "", required: true, hint: "3 to 30 lower-case letters, digits or hyphens" }], "Save address", async (v) => {
+        const o = await api("PUT", "/v1/organization/address", v); if (S.org) setOrg(o.address); toast("Saved"); render();
+      })));
 }
 
 async function pageModel(params) {
@@ -859,6 +1136,7 @@ async function pageApps() {
     { name: "client_type", label: "Client", type: "select", options: [{ value: "CONFIDENTIAL", label: "Server-side (has a secret)" }, { value: "PUBLIC", label: "Public (PKCE only)" }] },
     { name: "subject_type", label: "User identifier", type: "select", options: [{ value: "PAIRWISE", label: "Pairwise (private per app)" }, { value: "PUBLIC", label: "Same for every app" }] },
     { name: "min_acr", label: "Minimum sign-in", type: "select", options: [{ value: "", label: "Any" }, { value: "urn:ucp:acr:aal2", label: "Two factors" }, { value: "urn:ucp:acr:phr", label: "Device key (phishing-resistant)" }] },
+    { name: "token_alg", label: "Token signature", type: "select", options: [{ value: "RS256", label: "RS256 (works with every application)" }, { value: "EdDSA", label: "EdDSA (newer, shorter)" }] },
     { name: "criticality", label: "Criticality", type: "select", options: ["LOW", "MEDIUM", "HIGH"] },
     { name: "allowed_scopes", label: "Data the app may ask for", type: "checks", options: ["openid", "profile", "email", "roles", "offline_access"], value: ["openid", "profile", "email"] },
     { name: "released_roles", label: "Roles the app may see", type: "checks", options: roles.map((r) => r.name) },
@@ -950,7 +1228,7 @@ async function pageEvidence() {
 async function renderRegister(params) {
   if (params.tenant) S.tenant = params.tenant;
   if (!S.tenant) {
-    const f = formOf([{ name: "tenant", label: "Organization ID", required: true }], "Continue", async (v) => go("register", { tenant: v.tenant }));
+    const f = formOf([orgField()], "Continue", async (v) => go("register", { tenant: await orgId(v.tenant) }));
     return gate("Create an account", "Which organization are you signing up with?", f);
   }
   let notice;
@@ -1168,4 +1446,4 @@ async function tabSetup() {
     h("p", { class: "muted" }, "Notices are versioned and cannot change once published; publish a new version instead."), notice));
 }
 
-render();
+/* operator.js, loaded next, starts the first render */

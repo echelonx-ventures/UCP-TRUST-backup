@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -31,8 +32,12 @@ from pymysql.constants import ER
 
 from ucp_contracts import (GENESIS, ActivityFatal, ActivityRetryable, AggregateStore, Conflict, Edge, GraphStore, Invalid,
                            LedgerRecord, LedgerStore, NotFound, Permission, RateLimiter, SearchIndex, SimulatedCrash,
+                           Unavailable,
                            WorkflowEngine, has_nul)
+from ucp_kernel.migrations import Step, pending
 from ucp_kernel.text import normalize_tokens
+
+log = logging.getLogger("ucp.migrations")
 
 _SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _CONFLICT_CODES = (ER.DUP_ENTRY, ER.LOCK_DEADLOCK, ER.LOCK_WAIT_TIMEOUT)
@@ -47,30 +52,52 @@ def _parse_dsn(dsn: str) -> dict:
 
 
 class _My:
-    """Per-thread autocommit connections bound to one database."""
+    """Autocommit connections bound to one database, one per thread, shared by the stores of a server (`share`)."""
     IDLE_CHECK_S = 5.0
 
-    def __init__(self, dsn: str, schema: str, ddl: list[str]):
+    def __init__(self, dsn: str, schema: str, component: str, steps: list[Step], share: "_My | None" = None):
         if not _SCHEMA_RE.match(schema):
             raise Invalid("schema must be a lower-case SQL identifier")
         self.args, self.schema = _parse_dsn(dsn), schema
-        self._local = threading.local()
+        self._local = share._local if share else threading.local()
         c = pymysql.connect(**self.args, autocommit=True, charset="utf8mb4")
         try:
             with c.cursor() as cur:
                 cur.execute("SELECT GET_LOCK('ucp-ddl', 60)")          # several workers starting at once
                 try:
-                    cur.execute(f"CREATE DATABASE IF NOT EXISTS `{schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
-                    cur.execute(f"USE `{schema}`")
-                    for stmt in ddl:
-                        cur.execute(stmt)
+                    self._upgrade(cur, component, steps)
                 finally:
                     cur.execute("SELECT RELEASE_LOCK('ucp-ddl')")
         finally:
             c.close()
 
+    def _upgrade(self, cur, component, steps) -> None:
+        """MySQL commits each schema change on its own, so the statements of a step must be repeatable: one that stopped
+        halfway is run again from its start."""
+        cur.execute("SELECT 1 FROM information_schema.tables WHERE table_schema=%s AND table_name='schema_migrations'", (self.schema,))
+        applied = {}
+        if cur.fetchone():
+            cur.execute(f"SELECT version, digest, breaking FROM `{self.schema}`.schema_migrations WHERE component=%s", (component,))
+            applied = {v: (d, bool(b)) for v, d, b in cur.fetchall()}
+        todo = pending(component, applied, steps)
+        if not todo:
+            return
+        cur.execute(f"CREATE DATABASE IF NOT EXISTS `{self.schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+        cur.execute(f"USE `{self.schema}`")
+        cur.execute("CREATE TABLE IF NOT EXISTS schema_migrations(component VARCHAR(64), version INT, digest CHAR(32), breaking TINYINT, "
+                    "applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(component, version))")
+        for version, step in todo:
+            for stmt in step.sql:
+                cur.execute(stmt)
+            cur.execute("INSERT INTO schema_migrations(component, version, digest, breaking) VALUES(%s,%s,%s,%s)",
+                        (component, version, step.digest, int(step.breaking)))
+            log.info("database upgraded: %s to version %d", component, version)
+
     def _connect(self):
-        c = pymysql.connect(**self.args, database=self.schema, autocommit=True, charset="utf8mb4")
+        try:
+            c = pymysql.connect(**self.args, database=self.schema, autocommit=True, charset="utf8mb4")
+        except pymysql.OperationalError as e:
+            raise Unavailable(f"the database accepts no connection: {e.args[-1]}") from None
         with c.cursor() as cur:
             cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
         return c
@@ -164,8 +191,8 @@ class MySqlAggregateStore(AggregateStore):
         "sov VARCHAR(16), entry LONGTEXT, INDEX agg_outbox_ctx(tenant, sov, seq))",
     ]
 
-    def __init__(self, dsn: str, schema: str = "ucp", placements: dict | None = None, clock=None):
-        self.db = _My(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", placements: dict | None = None, clock=None, share: _My | None = None):
+        self.db = _My(dsn, schema, "aggregates", [Step(tuple(self.DDL))], share)
         self._fault = None
         self._placements = placements or {"eu": "eu-west-a", "us": "us-east-a", "in": "in-south-a"}
         c = iter(range(1_700_000_000_000_000_000, 2**62, 1_000))
@@ -267,6 +294,27 @@ class MySqlAggregateStore(AggregateStore):
             part = ids[i:i + 500]
             self.db.x(f"DELETE FROM agg_outbox WHERE tenant=%s AND sov=%s AND id IN ({_in(len(part))})", (ctx.tenant, ctx.sovereign, *part))
 
+    def prune_versions(self, ctx, before_ns, limit=5000):
+        with self.db.tx() as cur:
+            cur.execute("SELECT o.tenant, o.sov, o.kind, o.uid, o.version FROM agg_versions o JOIN agg_versions n ON n.tenant=o.tenant AND n.sov=o.sov AND "
+                        "n.kind=o.kind AND n.uid=o.uid AND n.version=o.version+1 WHERE o.tenant=%s AND o.sov=%s AND o.tx_ns<%s AND n.tx_ns<=%s LIMIT %s",
+                        (ctx.tenant, ctx.sovereign, before_ns, before_ns, limit))
+            rows = cur.fetchall()
+            if rows:
+                cur.executemany("DELETE FROM agg_versions WHERE tenant=%s AND sov=%s AND kind=%s AND uid=%s AND version=%s", rows)
+        return len(rows)
+
+    def purge(self, ctx, kind, before_ns, limit=5000):
+        which, args = ("l.deleted=1", ()) if kind is None else ("l.kind=%s", (kind,))
+        with self.db.tx() as cur:
+            cur.execute("SELECT l.tenant, l.sov, l.kind, l.uid FROM agg_latest l JOIN agg_versions v ON v.tenant=l.tenant AND v.sov=l.sov AND v.kind=l.kind "
+                        f"AND v.uid=l.uid AND v.version=l.version WHERE l.tenant=%s AND l.sov=%s AND {which} AND v.tx_ns<%s LIMIT %s FOR UPDATE OF l SKIP LOCKED",
+                        (ctx.tenant, ctx.sovereign, *args, before_ns, limit))
+            rows = cur.fetchall()
+            for t in ("agg_latest", "agg_versions", "agg_fields") if rows else ():
+                cur.executemany(f"DELETE FROM {t} WHERE tenant=%s AND sov=%s AND kind=%s AND uid=%s", rows)
+        return len(rows)
+
     def placement(self, ctx):
         return self._placements[ctx.sovereign]
 
@@ -293,8 +341,8 @@ class MySqlLedgerStore(LedgerStore):
         _GUARD_UPDATE, _GUARD_DELETE,
     ]
 
-    def __init__(self, dsn: str, schema: str = "ucp"):
-        self.db = _My(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", share: _My | None = None):
+        self.db = _My(dsn, schema, "ledger", [Step(tuple(self.DDL))], share)
         self._fault = None
 
     def inject_fault(self, point):
@@ -313,7 +361,7 @@ class MySqlLedgerStore(LedgerStore):
                 cur.execute("SELECT pos, hash FROM led_heads WHERE tenant=%s AND sov=%s AND seg=%s FOR UPDATE", k)
                 pos, head = cur.fetchone()
                 head = bytes(head)
-                if expected_prev_hash != head:
+                if expected_prev_hash is not None and expected_prev_hash != head:
                     raise Conflict("expected_prev_hash does not match head")
                 h = hashlib.sha256(head + data).digest()
                 cur.execute("INSERT INTO led_records VALUES(%s,%s,%s,%s,%s,%s,%s)", (*k, pos + 1, bytes(data), head, h))
@@ -395,8 +443,8 @@ class MySqlGraphStore(GraphStore):
         "INDEX grf_src(tenant, sov, src, type), INDEX grf_id(tenant, sov, edge_id, removed))",
     ]
 
-    def __init__(self, dsn: str, schema: str = "ucp", lag: int = 0, max_fanout: int = 10_000, max_depth: int = 6):
-        self.db = _My(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", lag: int = 0, max_fanout: int = 10_000, max_depth: int = 6, share: _My | None = None):
+        self.db = _My(dsn, schema, "graph", [Step(tuple(self.DDL))], share)
         self._lag, self._max_fanout, self._max_depth = lag, max_fanout, max_depth
 
     def _write(self, cur, ctx, op, edge_id):
@@ -472,8 +520,8 @@ class MySqlWorkflowEngine(WorkflowEngine):
         "signals LONGTEXT NOT NULL, cancel_reason TEXT NULL, INDEX wf_runnable(state))",
     ]
 
-    def __init__(self, dsn: str, activities: dict, schema: str = "ucp"):
-        self.db = _My(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, activities: dict, schema: str = "ucp", share: _My | None = None):
+        self.db = _My(dsn, schema, "workflow", [Step(tuple(self.DDL))], share)
         self.activities = activities
         self.crash_after_activity = None
 
@@ -619,8 +667,8 @@ class MySqlSearchIndex(SearchIndex):
         "PRIMARY KEY(tenant, sov, coll, token, doc))",
     ]
 
-    def __init__(self, dsn: str, schema: str = "ucp"):
-        self.db = _My(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", share: _My | None = None):
+        self.db = _My(dsn, schema, "search", [Step(tuple(self.DDL))], share)
 
     def index(self, ctx, collection, doc_id, fields, classification, purposes):
         if classification == "SECRET":
@@ -659,8 +707,8 @@ class MySqlRateLimiter(RateLimiter):
     Keys are namespaced by `prefix`, like the Redis provider's, so deployments can share a table."""
     DDL = ["CREATE TABLE IF NOT EXISTS rl_buckets(k VARCHAR(255) PRIMARY KEY, tokens DOUBLE NOT NULL, last_ns BIGINT NOT NULL)"]
 
-    def __init__(self, dsn: str, schema: str = "ucp", prefix: str = "ucp"):
-        self.db = _My(dsn, schema, self.DDL)
+    def __init__(self, dsn: str, schema: str = "ucp", prefix: str = "ucp", share: _My | None = None):
+        self.db = _My(dsn, schema, "limits", [Step(tuple(self.DDL))], share)
         self.prefix = prefix
 
     def _k(self, key: str) -> str:

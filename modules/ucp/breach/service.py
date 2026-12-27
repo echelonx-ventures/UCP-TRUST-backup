@@ -61,7 +61,7 @@ class BreachService:
         self.incidents = Repository(store, "breach_incident", clock)
         self.notifications_repo = Repository(store, "breach_notification", clock)
         self.observers: list = []       # fn(ctx, event): the SIEM exporter subscribes to security events
-        self.on_open: list = []         # fn(call, uid, subjects): e.g. the decision cache bumps its epoch
+        self.on_open: list = []         # fn(call, uid, subjects)
 
     def _emit(self, ctx, event: str, details: dict, severity: str = "HIGH") -> None:
         for fn in self.observers:

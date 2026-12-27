@@ -3,7 +3,7 @@
 Translates the wire protocol to the canonical federation operations in ucp.federation.service:
 discovery, JWKS, authorization code flow with mandatory PKCE (S256), token endpoint (authorization_code,
 refresh_token with rotation and reuse detection), userinfo, introspection (RFC 7662), revocation
-(RFC 7009) and RP-initiated logout. Tokens are JWS compact with EdDSA; access tokens follow RFC 9068.
+(RFC 7009) and RP-initiated logout. Tokens are JWS compact with RS256 or EdDSA, as set per application; access tokens follow RFC 9068.
 
 Handlers take the HTTP binding's Request and return (status, body, headers).
 """
@@ -15,6 +15,9 @@ from urllib.parse import unquote, urlencode
 from ..core.store import Call
 from . import jose
 from .service import ACR_RANK, SCOPES, FederationError
+
+
+KMS_ALG = {"RS256": "RSA-2048", "EdDSA": "ED25519"}
 
 
 def _redirect(uri: str, params: dict) -> tuple[int, dict, dict]:
@@ -59,17 +62,17 @@ class OidcAdapter:
         return req.form.get("client_id"), req.form.get("client_secret")
 
     def _verifier(self, call: Call):
-        pub = self.fed.public_key(call)
-        kid = jose.kid_for(pub)
-        return lambda k, data, sig: k == kid and self.fed.kms.verify(call.ctx, "ED25519", pub, data, sig)
+        keys = {jose.kid_for(pub): (alg, pub) for alg, pub in self.fed.token_keys(call).items()}
+        return lambda k, data, sig: k in keys and self.fed.kms.verify(call.ctx, KMS_ALG[keys[k][0]], keys[k][1], data, sig)
 
-    def _sign(self, call: Call, claims: dict, typ: str = "JWT") -> str:
-        kid = jose.kid_for(self.fed.public_key(call))
-        return jose.encode(dict(claims, iss=self.fed.issuer(call.ctx.tenant)), kid, lambda b: self.fed.sign(call, b), typ)
+    def _sign(self, call: Call, p: dict, claims: dict, typ: str = "JWT") -> str:
+        alg = p.get("token_alg", "EdDSA")                  # applications registered before there was a choice
+        kid = jose.kid_for(self.fed.token_keys(call)[alg])
+        return jose.encode(dict(claims, iss=self.fed.issuer(call.ctx.tenant)), kid, lambda b: self.fed.sign_token(call, alg, b), typ, alg)
 
     def _decode_access(self, call: Call, token: str) -> dict | None:
         try:
-            claims = jose.decode(token, self._verifier(call), typ="at+jwt")
+            claims = jose.decode(token, self._verifier(call), typ="at+jwt", algs=tuple(KMS_ALG))
         except ValueError:
             return None
         return claims if claims.get("iss") == self.fed.issuer(call.ctx.tenant) else None
@@ -84,7 +87,7 @@ class OidcAdapter:
             "revocation_endpoint": f"{iss}/revoke", "end_session_endpoint": f"{iss}/logout",
             "response_types_supported": ["code"], "response_modes_supported": ["query"],
             "grant_types_supported": ["authorization_code", "refresh_token"], "code_challenge_methods_supported": ["S256"],
-            "subject_types_supported": ["pairwise", "public"], "id_token_signing_alg_values_supported": ["EdDSA"],
+            "subject_types_supported": ["pairwise", "public"], "id_token_signing_alg_values_supported": list(KMS_ALG),
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
             "scopes_supported": sorted(SCOPES), "acr_values_supported": sorted(ACR_RANK, key=ACR_RANK.get),
             "claims_supported": ["sub", "name", "email", "email_verified", "roles", "acr", "amr", "auth_time", "sid", "nonce"],
@@ -92,7 +95,7 @@ class OidcAdapter:
 
     def jwks(self, req):
         call = self._call(req)
-        return 200, {"keys": [jose.jwk(self.fed.public_key(call))]}, {"Cache-Control": "max-age=300"}
+        return 200, {"keys": [(jose.jwk if alg == "EdDSA" else jose.rsa_jwk)(pub) for alg, pub in self.fed.token_keys(call).items()]}, {"Cache-Control": "max-age=300"}
 
     # ---- authorization endpoint -------------------------------------------------------------------------
     def authorize(self, req):
@@ -137,10 +140,10 @@ class OidcAdapter:
                 raise FederationError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token")
         except FederationError as ex:
             return _oauth_error(ex)
-        body = {"token_type": "Bearer", "access_token": self._sign(call, out["access"], "at+jwt"), "expires_in": out["expires_in"],
+        body = {"token_type": "Bearer", "access_token": self._sign(call, p, out["access"], "at+jwt"), "expires_in": out["expires_in"],
                 "scope": out["scope"]}
         if "id" in out:
-            body["id_token"] = self._sign(call, out["id"])
+            body["id_token"] = self._sign(call, p, out["id"])
         if "refresh_token" in out:
             body["refresh_token"] = out["refresh_token"]
         return 200, body, {"Pragma": "no-cache"}
@@ -188,7 +191,7 @@ class OidcAdapter:
         session_uid, partner = None, None
         if q.get("id_token_hint"):
             try:
-                claims = jose.decode(q["id_token_hint"], self._verifier(call), typ="JWT")     # expiry deliberately not checked
+                claims = jose.decode(q["id_token_hint"], self._verifier(call), typ="JWT", algs=tuple(KMS_ALG))     # expiry deliberately not checked
             except ValueError:
                 return 400, {"error": "invalid_request", "error_description": "id_token_hint is not valid"}, {}
             grant = self.fed.grant_by_sid(call, claims.get("sid", ""))

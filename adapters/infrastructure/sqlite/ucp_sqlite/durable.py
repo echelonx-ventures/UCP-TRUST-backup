@@ -13,6 +13,7 @@ import json
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
 from collections import deque
 
@@ -293,9 +294,18 @@ class SqliteKeyManager(KeyManager):
                 public BLOB, state TEXT, exportable INTEGER, domain TEXT, protection TEXT);
             CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT, op TEXT, key_ref TEXT, ok INTEGER);
         """)
+        if "at_ns" not in [r[1] for r in self.db.execute("PRAGMA table_info(audit)")]:
+            try:
+                self.db.execute("ALTER TABLE audit ADD COLUMN at_ns INTEGER")
+            except sqlite3.OperationalError:              # another worker starting at the same moment was first
+                pass
 
     def _log(self, ctx, op, ref, ok=True):
-        self.db.execute("INSERT INTO audit(tenant, op, key_ref, ok) VALUES(?,?,?,?)", (ctx.tenant, op, ref, int(ok)))
+        self.db.execute("INSERT INTO audit(tenant, op, key_ref, ok, at_ns) VALUES(?,?,?,?,?)", (ctx.tenant, op, ref, int(ok), time.time_ns()))
+
+    def prune_audit(self, before_ns):
+        with self._lock:
+            return self.db.execute("DELETE FROM audit WHERE at_ns < ?", (before_ns,)).rowcount
 
     def _get(self, ctx, ref):
         r = self.db.execute("SELECT tenant, sov, alg, purpose, sealed, public, state, exportable, domain, protection FROM keys WHERE ref=?",

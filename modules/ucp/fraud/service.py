@@ -12,7 +12,7 @@ an immutable label. Open alerts become risk factors (§12) for the decision engi
 """
 from __future__ import annotations
 
-from ..core.errors import ConflictVersion, GuardFailed, InvalidRequest, NotFound
+from ..core.errors import AlreadyExists, ConflictVersion, GuardFailed, InvalidRequest, NotFound
 from ..core.store import Call, Repository, StateMachine, system_call
 from ..core.util import HOUR, MINUTE, digest, new_uid
 
@@ -52,7 +52,7 @@ class FraudService:
     def _bump(self, call: Call, key: str, window: int, member: str | None = None) -> int:
         """Adds an observation and returns the count (or distinct members) inside the window."""
         now = self.clock.now()
-        for _ in range(5):
+        for _ in range(20):
             try:
                 doc, v = self.counters.get(call, key)
             except NotFound:
@@ -64,7 +64,7 @@ class FraudService:
                 else:
                     self.counters.create(call, key, doc, "fraud.signal.raised", {"key": key})
                 break
-            except ConflictVersion:
+            except (ConflictVersion, AlreadyExists):          # another request counted at the same moment
                 continue
         return len({o[1] for o in doc["obs"]}) if member is not None else len(doc["obs"])
 
