@@ -109,6 +109,7 @@ class OperatorService:
         p = self._person(call, by, uid)
         if p["state"] == "LOCKED":
             self.identity.unlock(call, uid, "SIGN_IN_RESET")
+        self.authn.reopen(call, uid)
         self.authn.revoke_all_authenticators(call, uid, "SIGN_IN_RESET")
         self.authn.revoke_all_sessions(call, uid, "SIGN_IN_RESET")
         return self._send_code(call, uid)
@@ -138,8 +139,8 @@ class OperatorService:
         _, secret = self.authn.enroll_totp(c, code)
         return {"secret_base32": secret, "period": 30, "digits": 6, "algorithm": "SHA1"}
 
-    def login(self, email: str, password: str, totp: str, ip: str | None) -> dict:
-        s = self.authn.login_password(Call(ctx=PLATFORM, actor="anonymous"), email, password, totp or "-", None, ip)
+    def login(self, email: str, password: str, totp: str, ip: str | None, device_id: str | None = None) -> dict:
+        s = self.authn.login_password(Call(ctx=PLATFORM, actor="anonymous"), email, password, totp or "-", device_id, ip)
         return {"token": s["token"], "expires_at": s["expires_at"], **self._view(self.identity.get(self._sys(), self.authn.validate(self._sys(), s["token"])["principal"]))}
 
     def authenticate(self, token: str) -> dict:

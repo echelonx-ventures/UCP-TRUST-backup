@@ -88,7 +88,7 @@ class RegistrationService:
             raise InvalidRequest("registration with this email domain is not allowed")
         if not display_name or len(display_name) > 128:
             raise InvalidRequest("a display name of up to 128 characters is required")
-        problems = factors.password_problems(password, email)
+        problems = self.authn.password_problems(password, email)
         if problems:
             raise InvalidRequest("password " + "; ".join(problems))
         jur = st["jurisdiction"]

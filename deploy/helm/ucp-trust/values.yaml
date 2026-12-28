@@ -63,13 +63,41 @@ backup:
   enabled: true
   schedule: "17 2 * * *"
   drillSchedule: "47 3 * * 0"
+  # Kept on the volume below. The off-site storage is set in the operator console, under Backups.
+  keep: 14
+  # Test restoring the off-site copy instead of the one on the volume. Turn it on once the off-site storage is set up.
+  drillOffsite: false
   storage: 50Gi
   storageClass: ""
+
+# How the internet reaches the server. Needs an ingress controller in the cluster; the host name comes from origin.
+ingress:
+  enabled: false
+  className: ""               # e.g. nginx; empty: the cluster's default
+  clusterIssuer: ""           # cert-manager issuer that obtains and renews the certificate
+  tlsSecretName: ""           # or a kubernetes.io/tls Secret you maintain
+  annotations: {}
+  exposeMetrics: false
 
 metrics:
   serviceMonitor:
     enabled: false
     interval: 30s
+  # Alerts and a Grafana dashboard for the Prometheus Operator; deploy/RUNBOOK.md says what to do about each. The alerts need
+  # serviceMonitor.enabled, and reach people only through an Alertmanager you set up.
+  alerts:
+    enabled: false
+    labels: {}                # e.g. {release: kube-prometheus-stack}, when your Prometheus selects rules by label
+    errorRatio: 0.02
+    slowSeconds: 1
+    eventsWaiting: 1000
+    failedMessages: 5
+    jobsLateMinutes: 20
+    backupLateHours: 26
+    drillLateDays: 8
+  dashboard:
+    enabled: false
+    labels: {grafana_dashboard: "1"}
 
 networkPolicy:
   enabled: true

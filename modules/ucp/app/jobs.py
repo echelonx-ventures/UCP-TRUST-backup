@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import logging
 
-from ucp_contracts import Ctx
+from ucp_contracts import Conflict, Ctx
+from ucp_contracts import NotFound as StoreNotFound
 
 from ..core.store import Generation, system_call
+from ..ops.platform_settings import PLATFORM
 
 log = logging.getLogger("ucp.jobs")
 
@@ -28,6 +30,7 @@ JOBS = {
     "breach.overdue_notifications": lambda c, call: len(c.breaches.overdue(call)),
     "siem.export": lambda c, call: c.siem.flush(call.ctx),
     "evidence.seal": lambda c, call: c.evidence.seal(call.ctx, c.tenant_keys(call.ctx)["evidence"])["up_to"],
+    "evidence.index": lambda c, call: c.evidence.catch_up(call.ctx, 20.0),
     "directory.emails": lambda c, call: c.directory.build(call),
     "retention.clean_up": lambda c, call: c.retention.run_if_due(call.ctx),
 }
@@ -82,4 +85,25 @@ def run_once(c, only: list[str] | None = None) -> dict:
                         log.warning("job %s failed for tenant %s: %s", name, t["tenant"], e)
             c.flush(ctx)
             report[t["tenant"]] = out
+    if not only:
+        _note_run(c, sum(str(x).startswith("error: ") for out in report.values() for x in out.values()))
     return report
+
+
+def _note_run(c, failures: int) -> None:
+    """When the jobs last ran, for the metrics of the servers: the jobs' own process ends before anyone could ask it."""
+    try:
+        _, v = c.aggregates.load(PLATFORM, "platform_run", "jobs")
+    except StoreNotFound:
+        v = 0
+    try:
+        c.aggregates.save(PLATFORM, "platform_run", "jobs", v, {"at": c.clock.now(), "failures": failures}, [])
+    except Conflict:
+        pass                                          # another run finished at this moment
+
+
+def last_run(c) -> dict:
+    try:
+        return c.aggregates.load(PLATFORM, "platform_run", "jobs")[0]
+    except StoreNotFound:
+        return {"at": 0, "failures": 0}

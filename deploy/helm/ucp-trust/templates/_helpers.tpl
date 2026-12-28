@@ -17,7 +17,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if not (hasPrefix "https://" .Values.origin) -}}{{ fail "origin must be an https URL" }}{{- end -}}
 {{- if and .Values.tls.clientCASecretName (not .Values.tls.secretName) -}}{{ fail "tls.clientCASecretName needs tls.secretName" }}{{- end -}}
+{{- if and .Values.metrics.alerts.enabled (not .Values.metrics.serviceMonitor.enabled) -}}{{ fail "metrics.alerts needs metrics.serviceMonitor.enabled: without the numbers no alert can fire" }}{{- end -}}
 {{- end -}}
+{{- define "ucp.host" -}}{{ (urlParse .Values.origin).hostname }}{{- end -}}
 {{- define "ucp.podSecurity" -}}
 runAsNonRoot: true
 runAsUser: 10001

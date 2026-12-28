@@ -3,9 +3,9 @@
 {{- $jobs := list (dict "name" "jobs" "schedule" .Values.jobs.schedule "cmd" (list "python" "/app/modules/serve.py" "--run-jobs-once") "backup" false) }}
 {{- if .Values.backup.enabled }}
 {{- $jobs = append $jobs (dict "name" "backup" "schedule" .Values.backup.schedule "backup" true
-      "cmd" (list "sh" "-c" "exec python /app/modules/backup.py create --profile production --out /backups/$(date -u +%Y%m%dT%H%M%SZ)")) }}
+      "cmd" (list "sh" "-c" "exec python /app/modules/backup.py create --profile production --report --keep $BACKUP_KEEP --out /backups/$(date -u +%Y%m%dT%H%M%SZ)")) }}
 {{- $jobs = append $jobs (dict "name" "backup-drill" "schedule" .Values.backup.drillSchedule "backup" true
-      "cmd" (list "sh" "-c" "exec python /app/modules/backup.py drill --in /backups/$(ls /backups | sort | tail -n 1)")) }}
+      "cmd" (list "sh" "-c" (ternary "exec python /app/modules/backup.py drill --report --offsite" "exec python /app/modules/backup.py drill --report --in /backups/$(ls /backups | grep -E '^[0-9]{8}T[0-9]{6}Z$' | sort | tail -n 1)" .Values.backup.drillOffsite))) }}
 {{- end }}
 {{- range $jobs }}
 ---
@@ -33,6 +33,8 @@ spec:
               image: "{{ $root.Values.image.repository }}:{{ $root.Values.image.tag }}"
               command: {{ toJson .cmd }}
               env: {{- include "ucp.env" $root | nindent 16 }}
+                - name: BACKUP_KEEP
+                  value: {{ $root.Values.backup.keep | quote }}
               envFrom:
                 - secretRef: {name: {{ include "ucp.secret" $root }}}
               securityContext: {{- include "ucp.containerSecurity" $root | nindent 16 }}

@@ -21,8 +21,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class HttpsCaller:
-    def __init__(self, allow_loopback: bool = False, timeout: float = 15.0):
-        self.allow_loopback, self.timeout = allow_loopback, timeout
+    def __init__(self, allow_loopback: bool = False, timeout: float = 15.0, text_limit: int = 300):
+        self.allow_loopback, self.timeout, self.text_limit = allow_loopback, timeout, text_limit
         self._open = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context())).open
 
     def __call__(self, method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, object]:
@@ -44,4 +44,4 @@ class HttpsCaller:
         try:
             return status, json.loads(raw) if raw else {}
         except ValueError:
-            return status, {"text": raw[:300].decode("utf-8", "replace")}
+            return status, {"text": raw[:self.text_limit].decode("utf-8", "replace")}

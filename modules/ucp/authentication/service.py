@@ -31,6 +31,10 @@ SESSION_SM = StateMachine("Session", {
 AAL_RANK = {"AAL1": 1, "AAL2": 2, "AAL3": 3}
 FACTOR_CODE_TTL, FACTOR_CODE_ATTEMPTS, FACTOR_CODES_PER_HOUR = 10 * MINUTE, 5, 5
 LOCKOUT_THRESHOLD, LOCKOUT_WINDOW, LOCKOUT_DURATION = 5, 15 * MINUTE, 15 * MINUTE
+# Wrong guesses are counted per lane, and a full lane stops only itself. Nobody can shut a person out by guessing at their
+# account: sessions go on, a browser they signed in with before has its own lane, and passkeys, device keys and outside
+# sign-in services cannot be guessed, so they have none.
+STRANGERS, CODES, LANES_KEPT = "strangers", "codes", 50
 
 
 def _h(token: str) -> str:
@@ -56,6 +60,7 @@ class AuthenticationService:
         self.clients = Repository(store, "client", clock)
         self.factor_codes = Repository(store, "factor_code", clock)
         self.notifications = None                 # set by the container: sends the code that lets a customer add a second factor
+        self.leaked = None                        # set by the container: fn(password) -> is it in a known leak (a service set up on screen)
         self.failure_observers: list = []         # fraud detection subscribes: fn(ctx, ip, username)
         self.session_observers: list = []         # fn(call, principal, aal): e.g. a sign-in answers a life-event claim
 
@@ -180,19 +185,26 @@ class AuthenticationService:
     def _login_email(self, call: Call, principal: str) -> str | None:
         return next((i["value"] for i in self.identity.get(call, principal)["identifiers"] if i["namespace"] == "EMAIL"), None)
 
+    def password_problems(self, password: str, email: str | None = None) -> list[str]:
+        """The rules for a new password, with the check against known leaks where the operator set one up."""
+        problems = factors.password_problems(password, email)
+        if not problems and self.leaked and self.leaked(password):
+            problems.append("has appeared in a data leak, so attackers try it; choose another one")
+        return problems
+
     def enroll_password(self, call: Call, password: str, enrollment_code: str | None = None, session_token: str | None = None) -> str:
         problems = factors.password_problems(password)              # before the code counts as used
         if not problems and enrollment_code:
             try:
                 email = self._login_email(call, self.enrollments.get(call, _h(enrollment_code))[0]["principal"])
-                problems = factors.password_problems(password, email)
+                problems = self.password_problems(password, email)
             except NotFound:
                 pass                                                 # refused below
         if problems:
             raise InvalidRequest("password " + "; ".join(problems))
         principal = self._authorize_enrollment(call, "PASSWORD", enrollment_code, session_token)
         email = self._login_email(call, principal)
-        problems = factors.password_problems(password, email)
+        problems = factors.password_problems(password, email) if enrollment_code else self.password_problems(password, email)
         if problems:
             raise InvalidRequest("password " + "; ".join(problems))
         had = bool(self._active(call, principal, "PASSWORD"))
@@ -255,10 +267,8 @@ class AuthenticationService:
         return None
 
     def _check_state(self, call: Call, p: dict) -> dict:
-        if p["state"] == "LOCKED":
-            if p.get("lockout_until", 0) <= self.clock.now():
-                return self.identity.unlock(call, p["uid"], "LOCKOUT_EXPIRED")
-            raise Unauthenticated("account temporarily locked")
+        if p["state"] == "LOCKED":                   # by an earlier release, which locked the whole account
+            return self.identity.unlock(call, p["uid"], "LOCKOUT_EXPIRED")
         if p["state"] != "ACTIVE":
             raise Unauthenticated("invalid credentials")
         return p
@@ -274,20 +284,57 @@ class AuthenticationService:
                 pass
             return self.profiles.get(call, principal)
 
-    def _record_failure(self, call: Call, p: dict, method: str):
+    @staticmethod
+    def _password_lane(prof: dict, device_id: str | None) -> str:
+        """Its own lane for a browser that signed in before. Its ID is random and only that browser sends it."""
+        return "known:" + _h(device_id)[:32] if device_id and device_id in prof["devices"] else STRANGERS
+
+    def lane_of(self, call: Call, username: str, device_id: str | None) -> str:
+        p = self._principal_for_login(call, username) if device_id else None
+        try:
+            return self._password_lane(self.profiles.get(call, p["uid"])[0], device_id) if p else STRANGERS
+        except NotFound:
+            return STRANGERS
+
+    def _need_open_lane(self, prof: dict, lane: str) -> None:
+        if prof.get("lanes", {}).get(lane, {}).get("closed_until", 0) > self.clock.now():
+            raise Unauthenticated("account temporarily locked")
+
+    def _record_failure(self, call: Call, p: dict, method: str, lane: str | None = None):
+        """Without a lane the attempt is only recorded: a signature cannot be guessed."""
         now = self.clock.now()
-        for _ in range(5):
+        for _ in range(20):
             prof, v = self._profile(call, p["uid"])
-            prof["failures"] = [t for t in prof["failures"] if t > now - LOCKOUT_WINDOW] + [now]
+            prof["failures"] = [t for t in prof["failures"] if t > now - LOCKOUT_WINDOW][-50:] + [now]
+            closed = False
+            if lane:
+                lanes = {k: x for k, x in prof.get("lanes", {}).items() if x["closed_until"] > now or any(t > now - LOCKOUT_WINDOW for t in x["at"])}
+                mine = lanes.setdefault(lane, {"at": [], "closed_until": 0})
+                mine["at"] = [t for t in mine["at"] if t > now - LOCKOUT_WINDOW] + [now]
+                if len(mine["at"]) >= LOCKOUT_THRESHOLD:
+                    mine.update(at=[], closed_until=now + LOCKOUT_DURATION)
+                    closed = True
+                prof["lanes"] = dict(list(lanes.items())[-LANES_KEPT:])
             try:
                 self.profiles.update(call, p["uid"], v, prof, "authn.attempt.failed",
-                                     {"principal_ref": p["uid"], "method": method, "recent_failures": len(prof["failures"])},
+                                     {"principal_ref": p["uid"], "method": method, "recent_failures": len(prof["failures"]), "guessing_stopped": closed},
                                      evidence={"evidence_class": "AUTHENTICATION", "outcome": "FAILED"})
-                break
+                return
             except ConflictVersion:
                 continue
-        if len(prof["failures"]) >= LOCKOUT_THRESHOLD and p["state"] == "ACTIVE":
-            self.identity.lock(system_call(call.ctx, "authentication"), p["uid"], now + LOCKOUT_DURATION)
+        raise ConflictVersion("too many attempts at once; try again")     # never answer an attempt that was not counted
+
+    def reopen(self, call: Call, principal: str) -> None:
+        """The owner is back (password or sign-in reset): earlier guesses no longer count."""
+        for _ in range(5):
+            prof, v = self._profile(call, principal)
+            if not prof.get("lanes"):
+                return
+            try:
+                self.profiles.update(call, principal, v, {**prof, "lanes": {}, "failures": []}, "authn.attempts.forgotten", {"principal_ref": principal})
+                return
+            except ConflictVersion:
+                continue
 
     def _record_success(self, call: Call, principal: str, device_id: str | None, ip: str | None, method: str, aal: str):
         now = self.clock.now()
@@ -298,6 +345,10 @@ class AuthenticationService:
             if device_id and device_id not in prof["devices"]:
                 prof["devices"][device_id] = now
             prof["failures"] = []
+            # A correct password reopens the password lanes, a correct code also the lane of the codes: whoever knows only the
+            # password must not get fresh guesses at the code by signing in again.
+            if method == "PASSWORD" and prof.get("lanes"):
+                prof["lanes"] = {k: x for k, x in prof["lanes"].items() if k == CODES and aal == "AAL1"}
             prof["previous_login_at"] = prof.get("last_login_at")
             prof["last_login_at"] = now
             try:
@@ -320,17 +371,21 @@ class AuthenticationService:
             self._observe_failure(call, ip, username)
             raise Unauthenticated("invalid credentials")
         p = self._check_state(call, p)
+        prof = self._profile(call, p["uid"])[0]
+        lane = self._password_lane(prof, device_id)
+        self._need_open_lane(prof, lane)
         pw = self._active(call, p["uid"], "PASSWORD")
         if not pw or not factors.verify_password(password, pw[0]["material"]["verifier"]):
             if not pw:
                 factors.burn_password_check(password)
-            self._record_failure(call, p, "PASSWORD")
+            self._record_failure(call, p, "PASSWORD", lane)
             self._observe_failure(call, ip, username)
             raise Unauthenticated("invalid credentials")
         aal, amr = "AAL1", ["pwd"]
         if totp_code:
+            self._need_open_lane(prof, CODES)
             if not self._verify_totp(call, p["uid"], totp_code):
-                self._record_failure(call, p, "TOTP")
+                self._record_failure(call, p, "TOTP", CODES)
                 raise Unauthenticated("invalid credentials")
             aal, amr = "AAL2", ["pwd", "otp"]
         self._record_success(call, p["uid"], device_id, ip, "PASSWORD", aal)
@@ -452,9 +507,20 @@ class AuthenticationService:
 
     def step_up_totp(self, call: Call, token: str, code: str) -> dict:
         s = self.validate(call, token)
+        self._need_open_lane(self._profile(call, s["principal"])[0], CODES)
         if not self._verify_totp(call, s["principal"], code):
-            self._record_failure(call, self.identity.get(call, s["principal"]), "TOTP")
+            self._record_failure(call, self.identity.get(call, s["principal"]), "TOTP", CODES)
             raise Unauthenticated("invalid code")
+        for _ in range(5):                            # a correct code: earlier wrong ones no longer count
+            prof, v = self._profile(call, s["principal"])
+            if CODES not in prof.get("lanes", {}):
+                break
+            prof["lanes"].pop(CODES)
+            try:
+                self.profiles.update(call, s["principal"], v, prof, "authn.attempts.forgotten", {"principal_ref": s["principal"]})
+                break
+            except ConflictVersion:
+                continue
         return self._raise_session(call, s, "AAL2", "otp", False)
 
     def step_up_device_key(self, call: Call, token: str, txn_id: str, signature_hex: str, origin: str) -> dict:

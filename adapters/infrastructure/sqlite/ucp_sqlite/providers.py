@@ -227,6 +227,8 @@ class SqliteLedgerStore(LedgerStore):
             CREATE TABLE IF NOT EXISTS locks(tenant TEXT, sov TEXT, seg TEXT PRIMARY KEY, until INTEGER);
             CREATE TABLE IF NOT EXISTS seals(ref TEXT PRIMARY KEY, tenant TEXT, sov TEXT, seg TEXT, upto INTEGER, body BLOB);
             CREATE TABLE IF NOT EXISTS payloads(tenant TEXT, ref TEXT, data BLOB, PRIMARY KEY(tenant, ref));
+            CREATE TABLE IF NOT EXISTS terms(tenant TEXT, sov TEXT, seg TEXT, term TEXT, pos INTEGER, PRIMARY KEY(tenant, sov, seg, term, pos)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS indexed(tenant TEXT, sov TEXT, seg TEXT, upto INTEGER, PRIMARY KEY(tenant, sov, seg));
             CREATE TRIGGER IF NOT EXISTS no_update BEFORE UPDATE ON records BEGIN SELECT RAISE(ABORT, 'ledger records are immutable'); END;
         """)
 
@@ -286,7 +288,45 @@ class SqliteLedgerStore(LedgerStore):
             r = self.db.execute("SELECT until FROM locks WHERE seg=?", (f"{ctx.tenant}/{ctx.sovereign}/{segment}",)).fetchone()
             if r and r[0] > now_ns:
                 raise Permission("segment is under retention lock")
-            self.db.execute("DELETE FROM records WHERE tenant=? AND sov=? AND seg=?", (ctx.tenant, ctx.sovereign, segment))
+            for t in ("records", "terms", "indexed"):
+                self.db.execute(f"DELETE FROM {t} WHERE tenant=? AND sov=? AND seg=?", (ctx.tenant, ctx.sovereign, segment))
+
+    def _indexed_to(self, k):
+        r = self.db.execute("SELECT upto FROM indexed WHERE tenant=? AND sov=? AND seg=?", k).fetchone()
+        return r[0] if r else 0
+
+    def indexed_to(self, ctx, segment):
+        with self._lock:
+            return self._indexed_to((ctx.tenant, ctx.sovereign, segment))
+
+    def index(self, ctx, segment, from_position, to_position, entries):
+        k = (ctx.tenant, ctx.sovereign, segment)
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                ok = self._indexed_to(k) == from_position
+                if ok:
+                    self.db.executemany("INSERT OR IGNORE INTO terms VALUES(?,?,?,?,?)", [(*k, t, p) for t, p in entries])
+                    self.db.execute("INSERT OR REPLACE INTO indexed VALUES(?,?,?,?)", (*k, to_position))
+                self.db.execute("COMMIT")
+                return ok
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def find(self, ctx, segment, term, before=None, limit=1000):
+        with self._lock:
+            return [r[0] for r in self.db.execute("SELECT pos FROM terms WHERE tenant=? AND sov=? AND seg=? AND term=? AND pos<? ORDER BY pos DESC LIMIT ?",
+                                                  (ctx.tenant, ctx.sovereign, segment, term, 2**62 if before is None else before, limit))]
+
+    def read_at(self, ctx, segment, positions):
+        out, want = [], sorted(set(positions))
+        with self._lock:
+            for i in range(0, len(want), 500):
+                part = want[i:i + 500]
+                out += self.db.execute(f"SELECT pos, data, prev, hash FROM records WHERE tenant=? AND sov=? AND seg=? AND pos IN ({','.join('?' * len(part))}) ORDER BY pos",
+                                       (ctx.tenant, ctx.sovereign, segment, *part)).fetchall()
+        return [LedgerRecord(p, bytes(d), bytes(pr), bytes(h)) for p, d, pr, h in out]
 
     def put_payload(self, ctx, data):
         with self._lock:

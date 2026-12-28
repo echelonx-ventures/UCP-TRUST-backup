@@ -258,7 +258,11 @@ class PostgresLedgerStore(LedgerStore):
         DROP TRIGGER IF EXISTS led_immutable ON led_records;
         CREATE TRIGGER led_immutable BEFORE UPDATE OR DELETE ON led_records FOR EACH ROW EXECUTE FUNCTION led_guard();
     """
-    STEPS = [Step((DDL,))]
+    INDEX = """
+        CREATE TABLE IF NOT EXISTS led_terms(tenant TEXT, sov TEXT, seg TEXT, term TEXT, pos BIGINT, PRIMARY KEY(tenant, sov, seg, term, pos));
+        CREATE TABLE IF NOT EXISTS led_indexed(tenant TEXT, sov TEXT, seg TEXT, upto BIGINT, PRIMARY KEY(tenant, sov, seg));
+    """
+    STEPS = [Step((DDL,)), Step((INDEX,))]
 
     def __init__(self, dsn: str, schema: str = "ucp", share: _Pg | None = None):
         self.pg = _Pg(dsn, schema, "ledger", self.STEPS, share)
@@ -316,7 +320,32 @@ class PostgresLedgerStore(LedgerStore):
             if r and r[0] > now_ns:
                 raise Permission("segment is under retention lock")
             conn.execute("SET LOCAL ucp.ledger_delete = 'on'")
-            conn.execute("DELETE FROM led_records WHERE tenant=%s AND sov=%s AND seg=%s", (ctx.tenant, ctx.sovereign, segment))
+            for t in ("led_records", "led_terms", "led_indexed"):
+                conn.execute(f"DELETE FROM {t} WHERE tenant=%s AND sov=%s AND seg=%s", (ctx.tenant, ctx.sovereign, segment))
+
+    def indexed_to(self, ctx, segment):
+        r = self.pg.conn.execute("SELECT upto FROM led_indexed WHERE tenant=%s AND sov=%s AND seg=%s", (ctx.tenant, ctx.sovereign, segment)).fetchone()
+        return r[0] if r else 0
+
+    def index(self, ctx, segment, from_position, to_position, entries):
+        k, conn = (ctx.tenant, ctx.sovereign, segment), self.pg.conn
+        with conn.transaction():
+            conn.execute("INSERT INTO led_indexed VALUES(%s,%s,%s,0) ON CONFLICT DO NOTHING", k)
+            if conn.execute("UPDATE led_indexed SET upto=%s WHERE tenant=%s AND sov=%s AND seg=%s AND upto=%s", (to_position, *k, from_position)).rowcount != 1:
+                return False
+            if entries:
+                conn.execute("INSERT INTO led_terms SELECT %s, %s, %s, t.term, t.pos FROM unnest(%s::text[], %s::bigint[]) t(term, pos) ON CONFLICT DO NOTHING",
+                             (*k, [t for t, _ in entries], [p for _, p in entries]))
+            return True
+
+    def find(self, ctx, segment, term, before=None, limit=1000):
+        return [r[0] for r in self.pg.conn.execute("SELECT pos FROM led_terms WHERE tenant=%s AND sov=%s AND seg=%s AND term=%s AND pos<%s ORDER BY pos DESC LIMIT %s",
+                                                   (ctx.tenant, ctx.sovereign, segment, term, 2**62 if before is None else before, limit)).fetchall()]
+
+    def read_at(self, ctx, segment, positions):
+        rows = self.pg.conn.execute("SELECT pos, data, prev, hash FROM led_records WHERE tenant=%s AND sov=%s AND seg=%s AND pos = ANY(%s) ORDER BY pos",
+                                    (ctx.tenant, ctx.sovereign, segment, list(positions))).fetchall()
+        return [LedgerRecord(p, bytes(d), bytes(pr), bytes(h)) for p, d, pr, h in rows]
 
     def put_payload(self, ctx, data):
         ref = f"payload-{uuid.uuid4()}"

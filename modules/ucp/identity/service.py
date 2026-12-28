@@ -220,10 +220,6 @@ class IdentityService:
         self._notify(call, uid, "DEACTIVATED", reason)
         return d
 
-    def lock(self, call: Call, uid: str, until_ns: int) -> dict:
-        return self.principals.transition(call, uid, PRINCIPAL_SM, "lock", "identity.principal.locked",
-                                          mutate=lambda d: d.update(lockout_until=until_ns), payload={"lockout_until": until_ns})
-
     def unlock(self, call: Call, uid: str, path: str) -> dict:
         return self.principals.transition(call, uid, PRINCIPAL_SM, "unlock", "identity.principal.unlocked",
                                           mutate=lambda d: d.pop("lockout_until", None), payload={"unlock_path": path})

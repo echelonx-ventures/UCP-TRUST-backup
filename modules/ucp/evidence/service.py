@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 
 from ucp_contracts import GENESIS, Conflict, Ctx
 
-from ..core.util import canonical_json, digest
+from ..core.util import MINUTE, canonical_json, digest
 
 SEGMENT = "evidence"
 
@@ -52,39 +53,99 @@ class EvidenceService:
         self.aggregates.save(ctx, "evidence_seal", ref, 0, seal, [])
         return seal
 
+    # ---- the search index: who a record is about and who acted -------------------------------------------------------
+    @staticmethod
+    def _term(kind: str, value: str) -> str:
+        return hashlib.sha256(f"{kind}|{value}".encode()).hexdigest()[:32]           # opaque: the index names nobody
+
+    def catch_up(self, ctx: Ctx, seconds: float = 2.0) -> int:
+        """Indexes what was recorded since the last time, for at most this long; returns where the index ends. Searches read
+        the rest directly, so they are complete whether or not the index is."""
+        until, pos = time.monotonic() + seconds, self.ledger.indexed_to(ctx, SEGMENT)
+        while True:
+            batch = self.ledger.read(ctx, SEGMENT, pos, 1000)
+            if not batch:
+                return pos
+            entries = []
+            for r in batch:
+                rec = json.loads(r.data)
+                entries += [(self._term("subject", s), r.position) for s in set(rec.get("subject_refs", []))]
+                if rec.get("actor_ref"):
+                    entries.append((self._term("actor", rec["actor_ref"]), r.position))
+            end = batch[-1].position + 1
+            pos = end if self.ledger.index(ctx, SEGMENT, pos, end, entries) else self.ledger.indexed_to(ctx, SEGMENT)      # or another process did it
+            if len(batch) < 1000 or time.monotonic() > until:
+                return pos
+
     # ---- read ----
-    def records(self, ctx: Ctx, with_details: bool = True) -> list[dict]:
-        out, pos = [], 0
+    def _open(self, ctx: Ctx, r, with_details: bool) -> dict:
+        rec = json.loads(r.data)
+        rec["position"], rec["record_hash"] = r.position, r.record_hash.hex()
+        return self.with_details(ctx, rec) if with_details else rec
+
+    def with_details(self, ctx: Ctx, rec: dict) -> dict:
+        raw = self.ledger.get_payload(ctx, rec["payload_ref"])
+        rec["details"] = json.loads(raw) if raw is not None else None               # None once shredded
+        return rec
+
+    def records(self, ctx: Ctx, with_details: bool = True, start: int = 0) -> list[dict]:
+        out, pos = [], start
         while True:
             batch = self.ledger.read(ctx, SEGMENT, pos, 1000)
             if not batch:
                 return out
-            for r in batch:
-                rec = json.loads(r.data)
-                rec["position"] = r.position
-                rec["record_hash"] = r.record_hash.hex()
-                if with_details:
-                    raw = self.ledger.get_payload(ctx, rec["payload_ref"])
-                    rec["details"] = json.loads(raw) if raw is not None else None   # None once shredded
-                out.append(rec)
+            out += [self._open(ctx, r, with_details) for r in batch]
             pos = batch[-1].position + 1
 
-    def query(self, ctx: Ctx, subject: str | None = None, action_prefix: str | None = None, actor: str | None = None) -> list[dict]:
+    def first_since(self, ctx: Ctx, at_ns: int) -> int:
+        """A position at or before the first record made at this time or later. Records are appended in the order of their time,
+        give or take the moment a process needs, which the margin covers."""
+        low, high = 0, self.ledger.head(ctx, SEGMENT)[0] + 1
+        while low < high:
+            mid = (low + high) // 2
+            if json.loads(self.ledger.read(ctx, SEGMENT, mid, 1)[0].data).get("recorded_at", 0) < at_ns - 5 * MINUTE:
+                low = mid + 1
+            else:
+                high = mid
+        return low
+
+    def _newest_first(self, ctx: Ctx, term: str | None):
+        """Every record that may match, newest first."""
+        covered = self.catch_up(ctx) if term else 0
+        end = self.ledger.head(ctx, SEGMENT)[0] + 1
+        while end > covered:                                   # not indexed (yet)
+            start = max(covered, end - 1000)
+            yield from reversed(self.ledger.read(ctx, SEGMENT, start, end - start))
+            end = start
+        while term:
+            found = self.ledger.find(ctx, SEGMENT, term, end, 500)
+            if not found:
+                return
+            yield from reversed(self.ledger.read_at(ctx, SEGMENT, found))
+            end = found[-1]
+
+    def query(self, ctx: Ctx, subject: str | None = None, action_prefix: str | None = None, actor: str | None = None,
+              limit: int | None = None) -> list[dict]:
+        """In the order they were recorded; with a limit, the latest ones."""
         res = []
-        for r in self.records(ctx):
+        for raw in self._newest_first(ctx, self._term("subject", subject) if subject else self._term("actor", actor) if actor else None):
+            if limit is not None and len(res) >= limit:
+                break
+            r = self._open(ctx, raw, False)
             if subject and subject not in r.get("subject_refs", []):
                 continue
             if action_prefix and not r.get("action", "").startswith(action_prefix):
                 continue
             if actor and r.get("actor_ref") != actor:
                 continue
-            res.append(r)
-        return res
+            res.append(self.with_details(ctx, r))
+        return res[::-1]
 
     def shred(self, ctx: Ctx, subject: str) -> int:
         """Erases record details for a subject (right to erasure) while keeping the chain intact."""
         n = 0
-        for r in self.records(ctx, with_details=False):
+        for raw in self._newest_first(ctx, self._term("subject", subject)):
+            r = json.loads(raw.data)
             if subject in r.get("subject_refs", []):
                 self.ledger.shred_payload(ctx, r["payload_ref"])
                 n += 1

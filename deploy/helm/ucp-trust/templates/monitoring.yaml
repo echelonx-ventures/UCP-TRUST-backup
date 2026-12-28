@@ -1,0 +1,77 @@
+{{- if .Values.metrics.alerts.enabled }}
+{{- $n := include "ucp.name" . }}
+{{- $sel := printf "service=\"%s\",namespace=\"%s\"" $n .Release.Namespace }}
+{{- $a := .Values.metrics.alerts }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $n }}
+  labels:
+    {{- include "ucp.labels" . | nindent 4 }}
+    {{- with $a.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ $n }}
+      rules:
+        - alert: UcpDown
+          expr: absent(up{ {{ $sel }} } == 1)
+          for: 2m
+          labels: {severity: critical}
+          annotations: {summary: No server answers, runbook: "RUNBOOK.md#ucpdown"}
+        - alert: UcpErrors
+          expr: sum(rate(ucp_http_requests_total{ {{ $sel }},status=~"5.."}[5m])) / sum(rate(ucp_http_requests_total{ {{ $sel }} }[5m])) > {{ $a.errorRatio }}
+          for: 5m
+          labels: {severity: critical}
+          annotations: {summary: Too many requests fail, runbook: "RUNBOOK.md#ucperrors"}
+        - alert: UcpSlow
+          expr: histogram_quantile(0.99, sum by (le) (rate(ucp_http_request_duration_seconds_bucket{ {{ $sel }} }[10m]))) > {{ $a.slowSeconds }}
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: One request in a hundred is slow, runbook: "RUNBOOK.md#ucpslow"}
+        - alert: UcpEventsWaiting
+          expr: max(ucp_outbox_pending{ {{ $sel }} }) > {{ $a.eventsWaiting }}
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: Events and evidence are not being passed on, runbook: "RUNBOOK.md#ucpeventswaiting"}
+        - alert: UcpMessagesFail
+          expr: sum(increase(ucp_messages_total{ {{ $sel }},result=~"FAILED|RETRY"}[30m])) > {{ $a.failedMessages }}
+          for: 5m
+          labels: {severity: critical}
+          annotations: {summary: Emails with codes and links are not delivered, runbook: "RUNBOOK.md#ucpmessagesfail"}
+        - alert: UcpJobsLate
+          expr: time() - max(ucp_jobs_last_run_time_seconds{ {{ $sel }} }) > {{ $a.jobsLateMinutes | int | mul 60 }}
+          for: 5m
+          labels: {severity: critical}
+          annotations: {summary: The scheduled jobs do not run, runbook: "RUNBOOK.md#ucpjobslate"}
+        - alert: UcpJobsFail
+          expr: max(ucp_jobs_last_run_failures{ {{ $sel }} }) > 0
+          for: 30m
+          labels: {severity: warning}
+          annotations: {summary: A scheduled job keeps failing, runbook: "RUNBOOK.md#ucpjobsfail"}
+        {{- if .Values.backup.enabled }}
+        - alert: UcpBackupLate
+          expr: time() - max(ucp_backup_last_success_time_seconds{ {{ $sel }} }) > {{ $a.backupLateHours | int | mul 3600 }}
+          for: 10m
+          labels: {severity: critical}
+          annotations: {summary: No good backup lately, runbook: "RUNBOOK.md#ucpbackuplate"}
+        - alert: UcpRestoreUntested
+          expr: time() - max(ucp_drill_last_success_time_seconds{ {{ $sel }} }) > {{ $a.drillLateDays | int | mul 86400 }}
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: Restoring a backup was not tested lately, runbook: "RUNBOOK.md#ucprestoreuntested"}
+        {{- end }}
+{{- end }}
+{{- if .Values.metrics.dashboard.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ucp.name" . }}-dashboard
+  labels:
+    {{- include "ucp.labels" . | nindent 4 }}
+    {{- toYaml .Values.metrics.dashboard.labels | nindent 4 }}
+data:
+  ucp-trust.json: {{ .Files.Get "dashboard.json" | quote }}
+{{- end }}

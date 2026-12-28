@@ -292,6 +292,36 @@ function formOf(fields, submitText, onSubmit, { extra } = {}) {
   return form;
 }
 
+/* The operator's bot check, on the public forms it covers. withBotCheck(f, name) shows the service's widget in the form;
+   await f.botToken() gives its answer (undefined where there is no check). An answer works once, so it is asked again after an error. */
+function withBotCheck(f, name) {
+  const b = BRAND.bot_check;
+  f.botToken = async () => undefined;
+  if (!b || !b.forms.includes(name)) return f;
+  let token = "", widget = null;
+  const box = h("div", { class: "botcheck" }), note = h("small", { role: "status" });
+  f.lastElementChild.before(h("div", { class: "field" }, box, note));
+  const lib = () => window[b.global];
+  const ready = new Promise((resolve, reject) => {
+    if (!document.querySelector("script[data-botcheck]")) document.head.append(h("script", { src: b.script, async: true, "data-botcheck": "1" }));
+    let n = 0;
+    const timer = setInterval(() => {
+      if (lib() && typeof lib().render === "function") { clearInterval(timer); resolve(); } else if (++n > 150) { clearInterval(timer); reject(new Error("timeout")); }
+    }, 100);
+  });
+  ready.then(() => {
+    widget = lib().render(box, { sitekey: b.site_key, callback: (t) => { token = t; note.textContent = ""; }, "expired-callback": () => { token = ""; } });
+  }).catch(() => { note.textContent = "The check that you are not a robot could not be loaded. Turn off content blockers for this page and reload it."; });
+  f.botToken = async () => {
+    if (!token) throw new ApiError(400, { message: "Please complete the check that you are not a robot" });
+    const t = token;
+    token = "";
+    setTimeout(() => { try { if (box.isConnected) lib().reset(widget); } catch { /* the form is gone */ } }, 1500);
+    return t;
+  };
+  return f;
+}
+
 function table(cols, rows, { onRow, empty = "Nothing here yet", selected } = {}) {
   if (!rows.length) return h("div", { class: "empty" }, empty);
   return h("div", { class: "tablewrap" }, h("table", null,
@@ -452,11 +482,12 @@ const orgField = () => ({ name: "tenant", label: "Organization", value: S.org ||
 /* The mail lists the organizations; the page says the same thing for every address. */
 function renderFind() {
   const back = h("p", { class: "muted" }, h("a", { href: "#login" }, "Back to sign-in"));
-  gate("Find your organization", "Enter your email and we'll send you a list of the organizations where you have an account.", formOf([
+  const f = formOf([
     { name: "email", label: "Email", type: "email", value: S.email, required: true, autocomplete: "email" }], "Send me the list", async (v) => {
-    await api("POST", "/v1/auth/find-organization", { email: v.email }, { auth: false });
+    await api("POST", "/v1/auth/find-organization", { email: v.email, bot_token: await f.botToken() }, { auth: false });
     gate("Check your email", `If ${v.email} has an account here, we sent a link for each organization.`, h("p", { class: "muted" }, "Nothing there? Check the spam folder, or ask your administrator."), back);
-  }), back);
+  });
+  gate("Find your organization", "Enter your email and we'll send you a list of the organizations where you have an account.", withBotCheck(f, "find_organization"), back);
 }
 
 async function renderLogin(params) {
@@ -574,12 +605,12 @@ async function renderSignup(params) {
       hint: "A colleague who can help if you lose access. We email them only after you confirm your address." },
   ], "Continue", async (v) => {
     if (!terms.checked) throw new ApiError(400, { message: "Please accept the terms first" });
-    await api("POST", "/v1/signups", { ...v, accept_terms: true }, { auth: false });
+    await api("POST", "/v1/signups", { ...v, accept_terms: true, bot_token: await f.botToken() }, { auth: false });
     gate("Check your email", `We sent a link to ${v.email}. Open it within 24 hours to create ${v.company}.`,
       h("p", { class: "muted" }, "Nothing there? Check the spam folder."), back);
   });
   f.lastElementChild.before(h("label", { class: "check" }, terms, h("span", null, "I accept the ", h("a", { href: s.terms_url, target: "_blank", rel: "noopener noreferrer" }, "terms"), ".")));
-  gate("Create an organization", "For companies and teams.", f, back);
+  gate("Create an organization", "For companies and teams.", withBotCheck(f, "signup"), back);
 }
 
 /* Forgotten password: ask for a link by email; the link comes back here with a code. */
@@ -592,11 +623,11 @@ function renderRecover(params) {
       { name: "email", label: "Email", type: "email", value: S.email, required: true, autocomplete: "username" },
     ], "Send me a link", async (v) => {
       setIdentity(await orgId(v.tenant), v.email);
-      await api("POST", "/v1/auth/password-reset", { email: v.email }, { auth: false });
+      await api("POST", "/v1/auth/password-reset", { email: v.email, bot_token: await f.botToken() }, { auth: false });
       gate("Check your email", `If ${v.email} has an account with a password, we sent a link to choose a new one. It works for 30 minutes.`,
         h("p", { class: "muted" }, "Nothing there? Check the spam folder, or ask your administrator to reset your sign-in."), back);
     });
-    return gate("Reset your password", "We'll email you a link to choose a new password.", f, back);
+    return gate("Reset your password", "We'll email you a link to choose a new password.", withBotCheck(f, "password_reset"), back);
   }
   history.replaceState(null, "", "#recover");              // the code should not stay in the address bar or the history
   const f = formOf([
@@ -924,6 +955,7 @@ async function pageDirectory(params) {
     form.reset();
     await search(q.value);
   }));
+  const importer = peopleImport(() => search(q.value));
   const resets = h("div");
   const showResets = async () => {
     const { pending } = await api("GET", "/v1/sign-in-resets");
@@ -943,8 +975,49 @@ async function pageDirectory(params) {
   await search("");
   await showResets();
   return h("div", { class: "stack" }, resets,
-    h("p", { class: "muted" }, "People arrive from the HR system (joiners, movers and leavers) or by invitation. Here you can see and adjust their access."), invite,
+    h("p", { class: "muted" }, "People arrive from the HR system (joiners, movers and leavers), by invitation or from a file. Here you can see and adjust their access."), invite, importer,
     h("div", { class: "spread" }, q, h("label", { class: "check" }, machines, "Include service accounts")), results, detail);
+}
+
+/* A CSV file: checked first, then added in batches so that progress shows and a pause can be continued. */
+function peopleImport(refresh) {
+  const file = h("input", { type: "file", accept: ".csv,text/csv,text/plain", "aria-label": "CSV file" }), out = h("div", { class: "stack", "aria-live": "polite" });
+  file.addEventListener("change", async () => {
+    if (!file.files[0]) return;
+    out.replaceChildren(h("p", { class: "muted" }, "Reading…"));
+    try {
+      const got = await api("POST", "/v1/people/import/check", { csv: await file.files[0].text() });
+      const status = h("p", { role: "status" }), refused = h("div");
+      let next = 0, invited = 0, late = 0;
+      const bad = [];
+      const start = act(`Invite ${got.people.length} ${got.people.length === 1 ? "person" : "people"}`, async () => {
+        while (next < got.people.length) {
+          status.textContent = `${next} of ${got.people.length} done…`;
+          const { results } = await api("POST", "/v1/people/import", { people: got.people.slice(next, next + got.batch) });
+          next += results.length;
+          for (const r of results) { if (r.result === "INVITED") invited++; else if (r.result === "ADDED") late++; else if (r.result === "REFUSED") bad.push(r); }
+        }
+        status.textContent = `Finished: ${invited} invited${late ? `, ${late} added whose email is delayed and will be retried` : ""}${bad.length ? `, ${bad.length} refused` : ""}.`;
+        refused.replaceChildren(bad.length ? table([["Email", (r) => r.email], ["Why", (r) => r.problem]], bad) : "");
+        start.remove(); file.value = "";
+        await refresh();
+      }, "primary");
+      out.replaceChildren(...[
+        got.people.length ? table([["Name", (p) => p.name], ["Email", (p) => p.email], ["Department", (p) => p.department], ["Manager", (p) => p.manager || "you"], ["Title", (p) => p.title || "—"]], got.people.slice(0, 20)) : h("p", null, "There is nobody new to add."),
+        got.people.length > 20 ? h("p", { class: "muted" }, `and ${got.people.length - 20} more`) : null,
+        got.already_here.length ? h("p", { class: "muted" }, `${got.already_here.length} already here; they are left as they are.`) : null,
+        got.ignored_columns.length ? h("p", { class: "muted" }, `Columns not used: ${got.ignored_columns.join(", ")}`) : null,
+        got.problems.length ? h("div", { class: "banner warn" }, "These lines will be left out:") : null,
+        got.problems.length ? table([["Line", (p) => String(p.line)], ["Email", (p) => p.email || "—"], ["Why", (p) => p.problem]], got.problems) : null,
+        got.people.length ? h("div", { class: "row" }, start) : null, status, refused].filter(Boolean));
+    } catch (ex) { out.replaceChildren(errorBanner(ex)); file.value = ""; }
+  });
+  return h("details", null, h("summary", null, "Import people from a file"),
+    h("p", { class: "muted" }, "A CSV file from a spreadsheet or HR system. The first line names the columns: name (or first name and last name), email and department; optional are manager (their email), title, employee number and employment type (employee, contractor or intern). Nothing happens until you confirm."),
+    h("div", { class: "row" }, file, act("Example file", async () => {
+      const a = h("a", { href: URL.createObjectURL(new Blob(["name,email,department,manager,title\nSam Lee,sam@example.com,Sales,,Head of Sales\nKim Roy,kim@example.com,Sales,sam@example.com,Account manager\n"], { type: "text/csv" })), download: "people.csv" });
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    })), out);
 }
 
 async function pageAdministrators() {
@@ -1251,10 +1324,10 @@ async function renderRegister(params) {
       consents: Object.fromEntries(purposes.map((p) => [p.code, v.consents.includes(p.code)])) };
     if (v.date_of_birth) body.date_of_birth = v.date_of_birth;
     if (v.guardian_email) body.guardian_email = v.guardian_email;
-    const r = await api("POST", "/v1/registrations", body, { auth: false });
+    const r = await api("POST", "/v1/registrations", { ...body, bot_token: await f.botToken() }, { auth: false });
     codeStep(r.registration, "verify", "Check your email", `If the address can be used, we sent a 6-digit code to ${v.email}.`);
   });
-  gate("Create an account", null, text ? h("div", { class: "banner info" }, text) : null, f,
+  gate("Create an account", null, text ? h("div", { class: "banner info" }, text) : null, withBotCheck(f, "registration"),
     h("p", { class: "muted" }, "Already have an account? ", h("a", { href: "#login" }, "Sign in")));
 
   function codeStep(uid, step, title, sub) {

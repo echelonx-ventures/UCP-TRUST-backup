@@ -85,9 +85,11 @@ from ..ops.operators import OperatorService
 from ..tenancy.directory import OrganizationDirectory
 from ..ops.retention import RetentionService
 from ..authentication import external as external_sign_in
+from ..authentication import outside_checks
 from ..billing import engine as provider_engine
 from ..ops import platform_texts
 from ..proofing import external as external_checks
+from . import channel as services
 from .channel import ConfiguredChannel, ConfiguredSink, sink, smtp
 from .relay import OutboxRelay
 
@@ -325,6 +327,23 @@ class Container:
         self.dev_loopback_targets = os.environ.get("UCP_DEV_LOOPBACK_TARGETS") == "1"
         from ucp_webapi import HttpsCaller
         self.call_out = HttpsCaller(self.dev_loopback_targets)
+        # passwords are chosen while someone waits: a slow leak service is skipped; its answer is a long list
+        self.leaked_passwords = outside_checks.LeakedPasswords(self.settings, HttpsCaller(self.dev_loopback_targets, timeout=4.0, text_limit=1 << 20))
+        self.bot_check = outside_checks.BotCheck(self.settings, self.call_out)
+        self.settings.checks["LEAKED_PASSWORDS"] = outside_checks.check_leaks
+        self.settings.checks["BOT_CHECK"] = lambda d, v: outside_checks.check_bots(d, v, local=self.dev_loopback_targets)
+        self.settings.hosts["LEAKED_PASSWORDS"] = self.settings.hosts["BOT_CHECK"] = provider_engine.hosts
+        self.settings.checks["BACKUP"] = lambda _d, v: self._check_storage(v)
+        self.settings.hosts["BACKUP"] = lambda _d, v: [v.get("endpoint", "").lower()]
+        from .jobs import last_run
+        self.metrics.gauge("ucp_jobs_last_run_time_seconds", "When the scheduled jobs last finished (0: never)", fn=lambda: last_run(self)["at"] // 1_000_000_000)
+        self.metrics.gauge("ucp_jobs_last_run_failures", "Jobs that failed in the last run", fn=lambda: last_run(self)["failures"])
+        for what in ("backup", "drill"):
+            self.metrics.gauge(f"ucp_{what}_last_success_time_seconds", f"When the last {what} succeeded (0: never recorded)",
+                               fn=lambda what=what: ((self.setting(f"{what}-status") or {}).get("last_good") or 0) // 1_000_000_000)
+        leaks = self.metrics.counter("ucp_leaked_password_checks_total", "New passwords checked against known leaks, by result", ("result",))
+        self.leaked_passwords.on_result = lambda result: leaks.inc(result=result)
+        self.authn.leaked = self.leaked_passwords
         self.webauthn.product = lambda: self.brand()["name"]
         self.notifications = NotificationService(self.aggregates, self.mail, c, self.kms, self.tenant_keys, self.identity)
         self.authn.notifications = self.notifications
@@ -457,6 +476,21 @@ class Container:
     def limit(self, bucket: str) -> tuple[float, float]:
         mine = (self.setting("rate-limits") or {}).get(bucket)
         return (mine["per_minute"] / 60, mine["at_once"]) if mine else self.rate_limits[bucket]
+
+    def _check_storage(self, values: dict) -> None:
+        try:
+            services.storage(values, self.dev_loopback_targets)
+        except ContractError as e:
+            raise InvalidRequest(str(e)) from None
+
+    def backup_storage(self):
+        """Where backups are copied to: set on screen, or in the environment."""
+        on = self.settings.active("BACKUP")
+        values = on[1] if on else services.storage_from_env(os.environ)
+        return services.storage(values, self.dev_loopback_targets) if values else None
+
+    def test_backup_storage(self, uid: str) -> dict:
+        return services.test_storage(self.settings.opened(uid)[1], self.dev_loopback_targets)
 
     def test_monitoring(self, uid: str) -> dict:
         try:

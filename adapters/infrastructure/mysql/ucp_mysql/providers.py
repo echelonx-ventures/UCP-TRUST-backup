@@ -340,9 +340,14 @@ class MySqlLedgerStore(LedgerStore):
         "CREATE TABLE IF NOT EXISTS led_payloads(tenant VARCHAR(128), ref VARCHAR(64), data LONGBLOB, PRIMARY KEY(tenant, ref))",
         _GUARD_UPDATE, _GUARD_DELETE,
     ]
+    INDEX = [
+        "CREATE TABLE IF NOT EXISTS led_terms(tenant VARCHAR(128), sov VARCHAR(16), seg VARCHAR(255), term VARCHAR(64), pos BIGINT, "
+        "PRIMARY KEY(tenant, sov, seg, term, pos))",
+        "CREATE TABLE IF NOT EXISTS led_indexed(tenant VARCHAR(128), sov VARCHAR(16), seg VARCHAR(255), upto BIGINT, PRIMARY KEY(tenant, sov, seg))",
+    ]
 
     def __init__(self, dsn: str, schema: str = "ucp", share: _My | None = None):
-        self.db = _My(dsn, schema, "ledger", [Step(tuple(self.DDL))], share)
+        self.db = _My(dsn, schema, "ledger", [Step(tuple(self.DDL)), Step(tuple(self.INDEX))], share)
         self._fault = None
 
     def inject_fault(self, point):
@@ -401,9 +406,37 @@ class MySqlLedgerStore(LedgerStore):
             cur.execute("SET @ucp_ledger_delete = 'on'")
             try:
                 cur.execute("DELETE FROM led_records WHERE tenant=%s AND sov=%s AND seg=%s", k)
-                cur.execute("DELETE FROM led_heads WHERE tenant=%s AND sov=%s AND seg=%s", k)
+                for t in ("led_heads", "led_terms", "led_indexed"):
+                    cur.execute(f"DELETE FROM {t} WHERE tenant=%s AND sov=%s AND seg=%s", k)
             finally:
                 cur.execute("SET @ucp_ledger_delete = NULL")
+
+    def indexed_to(self, ctx, segment):
+        r = self.db.q("SELECT upto FROM led_indexed WHERE tenant=%s AND sov=%s AND seg=%s", (ctx.tenant, ctx.sovereign, segment))
+        return r[0][0] if r else 0
+
+    def index(self, ctx, segment, from_position, to_position, entries):
+        k = (ctx.tenant, ctx.sovereign, segment)
+        self.db.x("INSERT IGNORE INTO led_indexed VALUES(%s,%s,%s,0)", k)
+        with self.db.tx() as cur:
+            cur.execute("SELECT upto FROM led_indexed WHERE tenant=%s AND sov=%s AND seg=%s FOR UPDATE", k)
+            if cur.fetchone()[0] != from_position:
+                return False
+            cur.execute("UPDATE led_indexed SET upto=%s WHERE tenant=%s AND sov=%s AND seg=%s", (to_position, *k))
+            if entries:
+                cur.executemany("INSERT IGNORE INTO led_terms VALUES(%s,%s,%s,%s,%s)", [(*k, t, p) for t, p in entries])
+            return True
+
+    def find(self, ctx, segment, term, before=None, limit=1000):
+        return [r[0] for r in self.db.q("SELECT pos FROM led_terms WHERE tenant=%s AND sov=%s AND seg=%s AND term=%s AND pos<%s ORDER BY pos DESC LIMIT %s",
+                                        (ctx.tenant, ctx.sovereign, segment, term, 2**62 if before is None else before, limit))]
+
+    def read_at(self, ctx, segment, positions):
+        if not positions:
+            return []
+        rows = self.db.q("SELECT pos, data, prev, hash FROM led_records WHERE tenant=%s AND sov=%s AND seg=%s AND pos IN %s ORDER BY pos",
+                         (ctx.tenant, ctx.sovereign, segment, tuple(positions)))
+        return [LedgerRecord(p, bytes(d), bytes(pr), bytes(h)) for p, d, pr, h in rows]
 
     def put_payload(self, ctx, data):
         ref = f"payload-{uuid.uuid4()}"

@@ -87,7 +87,7 @@ class RecoveryService:
         p = self.identity.get(call, uid)
         if p["state"] not in ("ACTIVE", "LOCKED"):
             raise GuardFailed(INVALID_LINK)
-        problems = factors.password_problems(password, self._email(p))
+        problems = self.authn.password_problems(password, self._email(p))
         if problems:
             raise InvalidRequest("password " + "; ".join(problems))
         strong = self.authn.working_second_factors(call, uid)
@@ -110,8 +110,9 @@ class RecoveryService:
                     self.links.update(sc, other, ov, {**o, "state": "VOID"}, "authn.password_reset.voided", {"principal_ref": uid})
                 except ConflictVersion:
                     pass                                  # someone used it at this moment; it changes the password as its holder asked
-        if p["state"] == "LOCKED":                        # the owner is back; the lock was against guessing the old password
+        if p["state"] == "LOCKED":
             self.identity.unlock(sc, uid, "PASSWORD_RESET")
+        self.authn.reopen(sc, uid)                        # the owner is back; the guesses were at the old password
         self.authn.replace_password(sc, uid, password)
         ended = self.authn.revoke_all_sessions(sc, uid, "PASSWORD_RESET")
         self.notifications.send(sc, "password_changed", self._email(p), {}, self._locale(p), recipient=uid)
@@ -205,6 +206,7 @@ class RecoveryService:
         old_codes = self.authn.open_enrollments(sc, uid)
         if p["state"] == "LOCKED":
             self.identity.unlock(sc, uid, "SIGN_IN_RESET")
+        self.authn.reopen(sc, uid)
         code = self.authn.issue_enrollment(sc, uid, CODE_TTL)
         sent = self.notifications.send(sc, "sign_in_reset", new_email or self._email(p), {"code": code, "link": self._link("enroll", call, code)},
                                        self._locale(p), recipient=uid)
