@@ -383,8 +383,8 @@ class Operator(Base):
         self.assertEqual(self.c.notifications.render(self.sc, "password_reset", {"link": "L"}, ["en"])[1], "Reset your password")
 
     def test_name_and_limits(self):
-        self.op("PUT", "/v1/platform/brand", {"name": "Kite ID", "support_url": "https://kite.example/help"})
-        self.assertEqual(self.api.handle("GET", "/v1/branding", {})[1], {"name": "Kite ID", "support_url": "https://kite.example/help"})
+        self.op("PUT", "/v1/platform/brand", {"name": "Kite ID", "support_url": "https://kite.example/help", "bot_check": None})
+        self.assertEqual(self.api.handle("GET", "/v1/branding", {})[1], {"name": "Kite ID", "support_url": "https://kite.example/help", "bot_check": None})
         self.assertEqual(self.c.webauthn.product(), "Kite ID")
         for bad in ({"name": ""}, {"name": "<b>"}, {"name": "x", "support_url": "javascript:alert(1)"}):
             self.op("PUT", "/v1/platform/brand", bad, expect=400)

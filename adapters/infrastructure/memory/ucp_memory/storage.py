@@ -173,6 +173,7 @@ class MemoryLedgerStore(LedgerStore):
         self._locks: dict = {}
         self._seals: dict = {}
         self._payloads: dict = {}
+        self._index: dict = {}      # (tenant, sov, segment) -> [covered up to, {term: [positions]}]
         self._fault = None
 
     def inject_fault(self, point):
@@ -225,6 +226,31 @@ class MemoryLedgerStore(LedgerStore):
             if self._locks.get(k, 0) > now_ns:
                 raise Permission("segment is under retention lock")
             self._segs.pop(k, None)
+            self._index.pop(k, None)
+
+    def indexed_to(self, ctx, segment):
+        with self._lock:
+            return self._index.get(self._k(ctx, segment), [0])[0]
+
+    def index(self, ctx, segment, from_position, to_position, entries):
+        with self._lock:
+            mine = self._index.setdefault(self._k(ctx, segment), [0, {}])
+            if mine[0] != from_position:
+                return False
+            for term, pos in sorted(set(entries), key=lambda e: e[1]):
+                mine[1].setdefault(term, []).append(pos)
+            mine[0] = to_position
+            return True
+
+    def find(self, ctx, segment, term, before=None, limit=1000):
+        with self._lock:
+            got = self._index.get(self._k(ctx, segment), [0, {}])[1].get(term, [])
+            return [p for p in reversed(got) if before is None or p < before][:limit]
+
+    def read_at(self, ctx, segment, positions):
+        with self._lock:
+            recs = self._segs.get(self._k(ctx, segment), [])
+            return [LedgerRecord(r.position, r.data, r.prev_hash, r.record_hash) for r in (recs[p] for p in sorted(set(positions)) if 0 <= p < len(recs))]
 
     def put_payload(self, ctx, data):
         with self._lock:

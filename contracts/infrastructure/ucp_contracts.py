@@ -120,6 +120,26 @@ class LedgerStore(abc.ABC):
     @abc.abstractmethod
     def read(self, ctx: Ctx, segment: str, from_position: int = 0, limit: int = 1000) -> list[LedgerRecord]: ...
 
+    # A search index over a segment: opaque terms of up to 64 characters -> positions. It covers every position below
+    # `indexed_to` and is filled afterwards, so appending stays as fast as it is and a release that knows nothing of the index
+    # can write to the same ledger. It is derived data: never proof of anything, and rebuilt from the records at any time.
+    @abc.abstractmethod
+    def indexed_to(self, ctx: Ctx, segment: str) -> int:
+        """The first position the index does not cover (0 for none)."""
+
+    @abc.abstractmethod
+    def index(self, ctx: Ctx, segment: str, from_position: int, to_position: int, entries: list[tuple[str, int]]) -> bool:
+        """Adds the terms of the positions from_position <= p < to_position and moves `indexed_to` there, atomically. False, and
+        nothing is changed, unless the index ends at from_position: of several indexers one wins."""
+
+    @abc.abstractmethod
+    def find(self, ctx: Ctx, segment: str, term: str, before: int | None = None, limit: int = 1000) -> list[int]:
+        """Positions with the term, highest first, below `before`."""
+
+    @abc.abstractmethod
+    def read_at(self, ctx: Ctx, segment: str, positions: list[int]) -> list[LedgerRecord]:
+        """The records at these positions, in ascending order."""
+
     @abc.abstractmethod
     def head(self, ctx: Ctx, segment: str) -> tuple[int, bytes]:
         """(last position or -1, head hash or GENESIS)."""
@@ -149,6 +169,23 @@ class LedgerStore(abc.ABC):
     def _tamper(self, ctx: Ctx, segment: str, position: int, data: bytes) -> None:
         """Test hook simulating an attacker with storage access (bypasses the contract)."""
         raise NotImplementedError
+
+
+class BackupStorage(abc.ABC):
+    """Where off-site copies of backups go. No delete on purpose: the credentials should not have that right."""
+    @abc.abstractmethod
+    def put(self, name: str, path: str) -> None:
+        """Stores a local file; returns only when the whole of it is stored."""
+
+    @abc.abstractmethod
+    def get(self, name: str, path: str) -> None: ...
+
+    @abc.abstractmethod
+    def size(self, name: str) -> int | None:
+        """None when there is no such file."""
+
+    @abc.abstractmethod
+    def names(self, prefix: str = "") -> list[str]: ...
 
 
 # ---- §25.3.1 Event Stream --------------------------------------------------------------

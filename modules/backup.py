@@ -7,6 +7,12 @@
   UCP_BACKUP_KEY=<64 hex> python3 modules/backup.py restore --in ./backups/2026-10-05 --pg-dsn <empty database DSN>
   UCP_BACKUP_KEY=<64 hex> python3 modules/backup.py drill   --in ./backups/2026-10-05
 
+  ... create --keep 14 --report    keep the last 14 backups next to this one; copy to the off-site storage set up in the operator console,
+                                   and show the result there
+  ... drill --offsite              the same check, on the latest off-site copy
+  ... fetch --out DIR [--name N]   the latest (or named) off-site copy. Where there is no database left to read the settings from, set
+                                   UCP_OFFSITE_ENDPOINT, _REGION, _BUCKET, _FOLDER, _ACCESS_KEY and _SECRET_KEY
+
 `drill` restores into a scratch location (a temporary directory, or a new temporary database), starts the platform
 on it and checks every tenant: the evidence chain and its seals verify, and the principals can be read. Run it on a
 schedule; an untested backup is not a backup.
@@ -23,6 +29,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -31,8 +38,10 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ucp  # noqa: E402,F401
+from ucp.app import paths  # noqa: E402,F401
+from ucp_contracts import ContractError  # noqa: E402
 from ucp.app.container import VERSION  # noqa: E402
-from ucp.ops import archive  # noqa: E402
+from ucp.ops import archive, offsite  # noqa: E402
 
 
 def _key_from_env() -> bytes:
@@ -151,6 +160,47 @@ def drill(in_dir: str, key: bytes, master_key: bytes | None = None) -> dict:
         drop_database(admin, name)
 
 
+def prune(out_dir: str, keep: int) -> list[str]:
+    """Deletes the oldest backups next to out_dir. Only directories that this program named by their time and finished count."""
+    parent = os.path.dirname(os.path.abspath(out_dir))
+    mine = sorted(n for n in os.listdir(parent) if re.fullmatch(r"\d{8}T\d{6}Z", n) and os.path.isfile(os.path.join(parent, n, "manifest.json")))
+    old = mine[:-keep] if keep > 0 else []
+    for n in old:
+        shutil.rmtree(os.path.join(parent, n))
+    return old
+
+
+def _platform(profile: str, data_dir: str | None):
+    from ucp.app.container import Container
+    return Container(profile=profile, data_dir=data_dir)
+
+
+def _storage(c=None):
+    from ucp.app import channel
+    values = channel.storage_from_env(os.environ)
+    if values and c is None:
+        return channel.storage(values, os.environ.get("UCP_DEV_LOOPBACK_TARGETS") == "1")
+    s = (c or _platform(os.environ.get("UCP_PROFILE", "production"), os.environ.get("UCP_DATA_DIR"))).backup_storage()
+    if s is None:
+        raise archive.BackupError("no off-site storage is set up")
+    return s
+
+
+def report(a, key, hsm) -> dict:
+    """create, then the off-site copy, and the outcome where the operator sees it."""
+    c = _platform(a.profile, a.data)
+    try:
+        m = create(a.profile, a.out, key, a.data, os.environ.get("UCP_PG_DSN"), None, hsm)
+        s = c.backup_storage()
+        if s:
+            offsite.upload(s, a.out)
+        offsite.record(c, "backup", True, offsite=bool(s), bytes=sum(f["size"] for f in m["files"]))
+        return m
+    except Exception as e:
+        offsite.record(c, "backup", False, problem=str(e)[:300] if isinstance(e, (archive.BackupError, ContractError)) else type(e).__name__)
+        raise
+
+
 def main():
     ap = argparse.ArgumentParser(description="UCP-TRUST backup and restore")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -158,10 +208,17 @@ def main():
     c.add_argument("--profile", choices=["sqlite", "production"], required=True)
     c.add_argument("--data", help="sqlite data directory")
     c.add_argument("--out", required=True)
+    c.add_argument("--keep", type=int, default=0, help="afterwards delete all but this many backups in the same directory")
+    c.add_argument("--report", action="store_true", help="copy off-site and record the outcome in the platform")
     c.add_argument("--include-softhsm", action="store_true", help="add the development SoftHSM token directory")
     for name in ("verify", "drill"):
         p = sub.add_parser(name)
-        p.add_argument("--in", dest="in_dir", required=True)
+        p.add_argument("--in", dest="in_dir", required=name == "verify")
+    p.add_argument("--offsite", action="store_true", help="test the latest off-site copy instead of --in")
+    p.add_argument("--report", action="store_true", help="record the outcome in the platform")
+    f = sub.add_parser("fetch")
+    f.add_argument("--out", required=True)
+    f.add_argument("--name")
     r = sub.add_parser("restore")
     r.add_argument("--in", dest="in_dir", required=True)
     r.add_argument("--data", help="empty directory for a sqlite restore")
@@ -177,7 +234,9 @@ def main():
                 hsm = next((ln.split("=", 1)[1].strip() for ln in open(conf) if ln.startswith("directories.tokendir")), None) if conf else None
                 if not hsm:
                     sys.exit("--include-softhsm needs SOFTHSM2_CONF with directories.tokendir")
-            m = create(a.profile, a.out, key, a.data, os.environ.get("UCP_PG_DSN"), None, hsm)
+            m = report(a, key, hsm) if a.report else create(a.profile, a.out, key, a.data, os.environ.get("UCP_PG_DSN"), None, hsm)
+            for n in prune(a.out, a.keep):
+                print(f"deleted the old backup {n}")
             print(f"backup written: {len(m['files'])} file(s), {sum(f['size'] for f in m['files'])} bytes")
         elif a.cmd == "verify":
             m = verify(a.in_dir, key)
@@ -185,14 +244,32 @@ def main():
         elif a.cmd == "restore":
             restore(a.in_dir, key, a.data, a.pg_dsn)
             print("restored")
+        elif a.cmd == "fetch":
+            print(f"downloaded {offsite.download(_storage(), a.name, a.out)}; now verify or restore it")
         else:
-            rep = drill(a.in_dir, key, mk)
+            if bool(a.in_dir) == a.offsite:
+                sys.exit("drill needs either --in or --offsite")
+            c = _platform(os.environ.get("UCP_PROFILE", "production"), os.environ.get("UCP_DATA_DIR")) if a.report else None
+            scratch = tempfile.mkdtemp(prefix="ucp-offsite-") if a.offsite else None
+            try:
+                if a.offsite:
+                    offsite.download(_storage(c), None, scratch)
+                rep = drill(scratch or a.in_dir, key, mk)
+                if c:
+                    offsite.record(c, "drill", rep["ok"], **({} if rep["ok"] else {"problem": "the restored data did not pass its checks"}))
+            except Exception as e:
+                if c:
+                    offsite.record(c, "drill", False, problem=str(e)[:300] if isinstance(e, (archive.BackupError, ContractError)) else type(e).__name__)
+                raise
+            finally:
+                if scratch:
+                    shutil.rmtree(scratch, ignore_errors=True)
             for t in rep["tenants"]:
                 print(f"  {t['name']}: evidence {t['evidence_records']} records ({'ok' if t['evidence_ok'] else 'BROKEN'}), "
                       f"{t['active_principals']} active principals")
             print("drill passed" if rep["ok"] else "DRILL FAILED")
             sys.exit(0 if rep["ok"] else 1)
-    except archive.BackupError as e:
+    except (archive.BackupError, ContractError) as e:
         sys.exit(f"backup error: {e}")
 
 

@@ -22,6 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ucp_contracts import ContractError, Ctx, Unavailable
 
+from ..authentication.service import STRANGERS
+from ..billing.service import PaymentRequired
+from ..governance import people_file
 from ..core.errors import DomainError, Forbidden, InvalidRequest, NotFound, RateLimited, Unauthenticated
 from ..core.store import Call
 from ..core.util import DAY
@@ -136,6 +139,8 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
         r("POST", r"/v1/me/email", self.my_email, auth="session")
         r("POST", r"/v1/me/email/confirm", self.my_email_confirm, auth="session")
         r("POST", r"/v1/people", self.person_invite, auth="session")
+        r("POST", r"/v1/people/import/check", self.people_check, auth="session")
+        r("POST", r"/v1/people/import", self.people_import, auth="session")
         r("POST", r"/v1/people/(?P<uid>[^/]+)/remove", self.person_remove, auth="session")
         r("POST", r"/v1/auth/password-reset", self.reset_start, auth="tenant")
         r("POST", r"/v1/auth/password-reset/confirm", self.reset_confirm, auth="tenant")
@@ -594,7 +599,14 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
             self._take("ip_anon", req.client_ip, ctx=req.ctx)
 
     def _user_key(self, req: Request) -> str:
-        return hashlib.sha256(f"{req.headers.get('x-tenant', '')}|{req.json['username'].strip().casefold()}".encode()).hexdigest()
+        """A browser this person signed in with before has its own bucket, so strangers guessing cannot use it up."""
+        name = req.json["username"].strip()
+        try:                                         # asked before and after the tenant is resolved: always from the header
+            ctx = self.c.ctx_for(req.headers.get("x-tenant", ""))
+            lane = self.c.authn.lane_of(Call(ctx=ctx, actor="anonymous"), name, req.headers.get("x-device-id"))
+        except DomainError:
+            lane = STRANGERS
+        return hashlib.sha256(f"{req.headers.get('x-tenant', '')}|{name.casefold()}|{lane}".encode()).hexdigest()
 
     def _limit_after(self, req: Request, template: str, auth) -> None:
         if template in LIMIT_EXEMPT or req.ctx is None:
@@ -740,6 +752,7 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
         company, name, email, region, cname, cemail = req.text("company", "name", "email", "region", "colleague_name", "colleague_email")
         self.c.signups._need_enabled()
         self._take("signup", req.client_ip)
+        self.c.bot_check.need("signup", req.json.get("bot_token"))
         self._take("signup_mail", hashlib.sha256(email.strip().casefold().encode()).hexdigest())
         return 202, self.c.signups.start(company, name, email, region, cname, cemail, req.json.get("accept_terms"))
 
@@ -755,13 +768,54 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
     def person_invite(self, req):
         name, email, department = req.text("name", "email", "department")
         self._authz(req, "ucp:person.manage")
-        uid, code = self.c.governance.invite(req.call, clean_name(name, "the name"), clean_email(email, "the email"), department, req.opt_text("manager"))
+        uid, emailed = self._invite(req, clean_name(name, "the name"), clean_email(email, "the email"), department, req.opt_text("manager"))
+        return 201, {"principal": uid, "emailed": emailed}
+
+    def people_check(self, req):
+        """Reads a CSV file and says what an import would do. Adds nobody."""
+        (text,) = req.text("csv")
+        self._authz(req, "ucp:person.manage")
+        find = people_file.resolver(self.c.identity, req.call)
+        return 200, people_file.read(text, lambda email: find(email) is not None)
+
+    def people_import(self, req):
+        """Adds a batch of the rows people_check returned. Whoever is there already is skipped, so it can be repeated."""
+        (rows,) = req.need("people")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= people_file.BATCH or not all(isinstance(r, dict) for r in rows):
+            raise InvalidRequest(f"people must be a list of 1 to {people_file.BATCH}")
+        self._authz(req, "ucp:person.manage")
+        find, results = people_file.resolver(self.c.identity, req.call), []
+        for raw in rows:
+            out = {"email": str(raw.get("email", ""))[:254]}
+            results.append(out)
+            try:
+                r = people_file.clean_row(raw)
+                manager = find(r["manager"]) if r["manager"] else None
+                if find(r["email"]):
+                    out["result"] = "ALREADY_HERE"
+                elif r["manager"] and not manager:
+                    raise InvalidRequest("their manager is not here")
+                else:
+                    more = {k: r[k] for k in ("title", "employee_no", "employment_type") if r[k]}
+                    _, emailed = self._invite(req, r["name"], r["email"], r["department"], manager, **more)
+                    out["result"] = "INVITED" if emailed else "ADDED"            # the mail is retried
+            except PaymentRequired:                                      # nobody after this one can be added either
+                if len(results) == 1:
+                    raise
+                results.pop()
+                break
+            except DomainError as e:
+                out.update(result="REFUSED", problem=e.message)
+        return 200, {"results": results}
+
+    def _invite(self, req, name, email, department, manager, **more) -> tuple[str, bool]:
+        uid, code = self.c.governance.invite(req.call, name, email, department, manager, **more)
         origin, tenant, n = self.c.recovery.origin, req.ctx.tenant, self.c.notifications
         sent = n.send(req.call, "person_invite", email.strip(), {
             "company": self.c.tenancy.tenant(req.ctx.sovereign, tenant)["name"], "inviter": self._name(req, req.call.actor), "tenant": tenant,
             "link": f"{origin}/ui/#enroll?" + urlencode({"tenant": tenant, "email": email.strip(), "code": code}),
             "sign_in": f"{origin}/ui/#login?" + urlencode({"tenant": tenant})}, recipient=uid)
-        return 201, {"principal": uid, "emailed": all(n.delivery(req.call, d)["state"] == "SENT" for d in n.request(req.call, sent)["deliveries"])}
+        return uid, all(n.delivery(req.call, d)["state"] == "SENT" for d in n.request(req.call, sent)["deliveries"])
 
     def person_remove(self, req):
         (reason,) = req.text("reason")
@@ -775,6 +829,7 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
     def org_mail(self, req):
         """The answer, and how long it takes, is the same whether or not the address has an account anywhere."""
         address = clean_email(req.text("email")[0], "the email")
+        self.c.bot_check.need("find_organization", req.json.get("bot_token"))
         self._take("signup_mail", "find|" + hashlib.sha256(address.encode()).hexdigest())
 
         def job():
@@ -823,6 +878,7 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
         """Looking the address up and mailing the link happen after the answer, so neither the answer nor its timing tells
         whether the address has an account."""
         (address,) = req.text("email")
+        self.c.bot_check.need("password_reset", req.json.get("bot_token"))
         ctx = req.ctx
 
         def job():
@@ -1105,8 +1161,11 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
     def evidence_query(self, req):
         self._authz(req, "ucp:evidence.read")
         self.c.flush(req.ctx)
-        recs = self.c.evidence.query(req.ctx, req.query.get("subject"), req.query.get("action"), req.query.get("actor"))
-        return 200, {"records": recs[-int(req.query.get("limit", "200")):]}
+        try:
+            limit = min(max(int(req.query.get("limit", "200")), 1), 5000)
+        except ValueError:
+            raise InvalidRequest("limit must be a number") from None
+        return 200, {"records": self.c.evidence.query(req.ctx, req.query.get("subject"), req.query.get("action"), req.query.get("actor"), limit)}
 
     def events(self, req):
         self._authz(req, "ucp:events.read")
@@ -1170,7 +1229,18 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
             data = f.read()
         ctype = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8",
                  "svg": "image/svg+xml"}.get(name.rsplit(".", 1)[-1], "application/octet-stream")
-        return 200, data, {"Content-Type": ctype, "Cache-Control": "no-cache", **UI_HEADERS}
+        return 200, data, {"Content-Type": ctype, "Cache-Control": "no-cache", **(self._page_headers() if name == "index.html" else UI_HEADERS)}
+
+    def _page_headers(self) -> dict:
+        """The page may load the bot check the operator turned on, from the addresses in its description, and nothing else."""
+        w = self.c.bot_check.widget()
+        if not w:
+            return UI_HEADERS
+        more = " ".join(w["sources"])
+        csp = UI_HEADERS["Content-Security-Policy"]
+        for part in ("script-src", "style-src", "connect-src"):
+            csp = csp.replace(f"{part} 'self'", f"{part} 'self' {more}")
+        return {**UI_HEADERS, "Content-Security-Policy": f"{csp}; frame-src {more}"}
 
     # ---- customer identity ---------------------------------------------------------------------------
     def _session(self, req):
@@ -1179,6 +1249,7 @@ class Api(GovernanceRoutes, ProductionRoutes, OperatorRoutes):
     def reg_start(self, req):
         email, password, name = req.need("email", "password", "display_name")
         j = req.json
+        self.c.bot_check.need("registration", j.get("bot_token"))
         return 202, self.c.registration.start(req.call, email, password, name, j.get("locale", "en"), j.get("date_of_birth"),
                                               j.get("consents"), j.get("guardian_email"), req.client_ip, req.headers.get("x-device-id"))
 

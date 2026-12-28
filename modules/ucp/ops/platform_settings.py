@@ -15,8 +15,8 @@ from ..core.errors import AlreadyExists, GuardFailed, InvalidRequest, NotFound
 from ..core.store import Call, Repository, system_call
 
 PLATFORM = Ctx("platform", "eu")
-KINDS = ("PAYMENT", "EMAIL", "SIGN_IN", "IDENTITY", "SCREENING", "MONITORING")
-ONE_AT_A_TIME = ("EMAIL", "IDENTITY", "SCREENING", "MONITORING")
+KINDS = ("PAYMENT", "EMAIL", "SIGN_IN", "IDENTITY", "SCREENING", "MONITORING", "BOT_CHECK", "LEAKED_PASSWORDS", "BACKUP")
+ONE_AT_A_TIME = ("EMAIL", "IDENTITY", "SCREENING", "MONITORING", "BOT_CHECK", "LEAKED_PASSWORDS", "BACKUP")
 FRESH_S = 15.0                      # other server processes notice a change within this time
 EMAIL_FIELDS = [{"name": "host", "label": "Mail server (SMTP host)", "secret": False}, {"name": "port", "label": "Port", "secret": False, "optional": True},
                 {"name": "security", "label": "Encryption", "secret": False, "options": ["starttls", "tls"]}, {"name": "from", "label": "Sender, e.g. Acme <no-reply@acme.example>", "secret": False},
@@ -25,7 +25,11 @@ EMAIL_FIELDS = [{"name": "host", "label": "Mail server (SMTP host)", "secret": F
 MONITORING_FIELDS = [{"name": "endpoint", "label": "Address of the monitoring service (SIEM)", "secret": False, "hint": "Events are sent as JSON to this address plus /v1/security-events"},
                      {"name": "token", "label": "Authorization header", "secret": True, "hint": "e.g. Bearer …", "optional": True},
                      {"name": "min_severity", "label": "Send events from", "secret": False, "options": ["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]}]
-FIXED = {"EMAIL": EMAIL_FIELDS, "MONITORING": MONITORING_FIELDS}
+BACKUP_FIELDS = [{"name": "endpoint", "label": "Address of the storage", "secret": False, "hint": "Any S3-compatible storage, e.g. https://s3.eu-central-1.amazonaws.com. Choose another provider or region than the server's"},
+                 {"name": "region", "label": "Region", "secret": False, "hint": "As the provider names it, e.g. eu-central-1 or auto"}, {"name": "bucket", "label": "Bucket", "secret": False},
+                 {"name": "folder", "label": "Folder", "secret": False, "optional": True}, {"name": "access_key", "label": "Access key ID", "secret": False},
+                 {"name": "secret_key", "label": "Secret access key", "secret": True, "hint": "Needs the rights to list, read and write, not to delete. Remove old copies with a lifecycle rule at the provider"}]
+FIXED = {"EMAIL": EMAIL_FIELDS, "MONITORING": MONITORING_FIELDS, "BACKUP": BACKUP_FIELDS}
 
 
 class PlatformSettings:

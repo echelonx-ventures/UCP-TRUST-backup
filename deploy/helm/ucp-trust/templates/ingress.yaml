@@ -1,0 +1,42 @@
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "ucp.name" . }}
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+  {{- if or .Values.ingress.annotations .Values.ingress.clusterIssuer }}
+  annotations:
+    {{- with .Values.ingress.clusterIssuer }}
+    cert-manager.io/cluster-issuer: {{ . | quote }}
+    {{- end }}
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  tls:
+    - hosts: [{{ include "ucp.host" . | quote }}]
+      secretName: {{ .Values.ingress.tlsSecretName | default (printf "%s-ingress-tls" (include "ucp.name" .)) }}
+  rules:
+    - host: {{ include "ucp.host" . | quote }}
+      http:
+        paths:
+          {{- if not .Values.ingress.exposeMetrics }}
+          # the numbers are for your monitoring, inside the cluster: outside, /metrics leads nowhere
+          - {path: /metrics, pathType: Prefix, backend: {service: {name: {{ include "ucp.name" . }}-nowhere, port: {number: 80}}}}
+          {{- end }}
+          - {path: /, pathType: Prefix, backend: {service: {name: {{ include "ucp.name" . }}, port: {name: http}}}}
+{{- if not .Values.ingress.exposeMetrics }}
+---
+apiVersion: v1
+kind: Service                      # selects nothing on purpose
+metadata:
+  name: {{ include "ucp.name" . }}-nowhere
+  labels: {{- include "ucp.labels" . | nindent 4 }}
+spec:
+  ports: [{port: 80}]
+{{- end }}
+{{- end }}

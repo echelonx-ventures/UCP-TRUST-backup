@@ -111,30 +111,25 @@ class AuditService:
     def records(self, call: Call, uid: str, action_prefix: str | None = None) -> list[dict]:
         """The auditor's view: in-scope records only, with details unless they were shredded."""
         eng = self._active_for(call, uid)
-        out = [r for r in self.evidence.records(call.ctx) if self._in_scope(eng, r)
-               and (not action_prefix or r.get("action", "").startswith(action_prefix))]
+        start = self.evidence.first_since(call.ctx, eng["period_from"])               # nothing is recorded before it happens
+        out = [self.evidence.with_details(call.ctx, r) for r in self.evidence.records(call.ctx, with_details=False, start=start)
+               if self._in_scope(eng, r) and (not action_prefix or r.get("action", "").startswith(action_prefix))]
         self._record_read(call, eng, "records_read", len(out))
         return out
 
     # ---- packages ----------------------------------------------------------------------------------------------
     def package(self, call: Call, uid: str) -> dict:
         eng = self._active_for(call, uid)
-        raw = []
-        pos = 0
-        while True:
-            batch = self.ledger.read(call.ctx, "evidence", pos, 1000)
-            if not batch:
-                break
-            raw += batch
+        items, pos = [], self.evidence.first_since(call.ctx, eng["period_from"])
+        while batch := self.ledger.read(call.ctx, "evidence", pos, 1000):
             pos = batch[-1].position + 1
-        items = []
-        for r in raw:
-            rec = json.loads(r.data)
-            if not self._in_scope(eng, rec):
-                continue
-            payload = self.ledger.get_payload(call.ctx, rec.get("payload_ref", ""))
-            items.append({"position": r.position, "data": base64.b64encode(r.data).decode(), "prev_hash": r.prev_hash.hex(),
-                          "record_hash": r.record_hash.hex(), "details": json.loads(payload) if payload is not None else None})
+            for r in batch:
+                rec = json.loads(r.data)
+                if not self._in_scope(eng, rec):
+                    continue
+                payload = self.ledger.get_payload(call.ctx, rec.get("payload_ref", ""))
+                items.append({"position": r.position, "data": base64.b64encode(r.data).decode(), "prev_hash": r.prev_hash.hex(),
+                              "record_hash": r.record_hash.hex(), "details": json.loads(payload) if payload is not None else None})
         seals = [self.store.load(call.ctx, "evidence_seal", s)[0] for s in self.store.query(call.ctx, "evidence_seal", "segment", "evidence")]
         last = max(items, key=lambda i: i["position"])["position"] if items else -1
         covering = sorted((s for s in seals if s["up_to"] >= last), key=lambda s: s["up_to"])
@@ -211,11 +206,20 @@ class AuditService:
                 and (not rule["action_prefix"] or rec.get("action", "").startswith(rule["action_prefix"]))
                 and (not rule["outcome"] or rec.get("outcome") == rule["outcome"]))
 
+    def _scan_from(self, call: Call, names: list[str]) -> int:
+        """What is new, and before it one window (plus an hour, for records that arrive late) of what was already scanned."""
+        starts = []
+        for rule in (self.rules.get(call, n)[0] for n in names):
+            last = self.ledger.read(call.ctx, "evidence", rule["scanned_to"], 1) if rule["scanned_to"] >= 0 else []
+            starts.append(self.evidence.first_since(call.ctx, json.loads(last[0].data)["recorded_at"] - (rule["window_minutes"] + 60) * MINUTE) if last else 0)
+        return min(starts)
+
     def evaluate(self, call: Call) -> list[dict]:
         """Scans evidence recorded since each rule's last scan and raises findings. Idempotent."""
-        records = self.evidence.records(call.ctx, with_details=False)
+        names = self.rules.find(call, "state", "ACTIVE")
+        records = self.evidence.records(call.ctx, with_details=False, start=self._scan_from(call, names)) if names else []
         new = []
-        for name in self.rules.find(call, "state", "ACTIVE"):
+        for name in names:
             rule, v = self.rules.get(call, name)
             hits: dict = {}
             window = rule["window_minutes"] * MINUTE

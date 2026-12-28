@@ -36,8 +36,10 @@ class EmailChangeService:
                 raise StepUpRequired("confirm with your second factor first", required_aal="AAL2")
         else:
             pw = self.authn._active(call, p["uid"], "PASSWORD")
+            lane = f"session:{s['uid']}"                # a stolen session must not be a way to guess the password
+            self.authn._need_open_lane(self.authn.profile(call, p["uid"]), lane)
             if pw and not (password and factors.verify_password(password, pw[0]["material"]["verifier"])):
-                self.authn._record_failure(call, p, "PASSWORD")
+                self.authn._record_failure(call, p, "PASSWORD", lane)
                 raise InvalidRequest("that password is not correct")
             if not pw and self.clock.now() - s["auth_time"] > CODE_TTL:
                 raise Unauthenticated("sign in again first")

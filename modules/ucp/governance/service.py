@@ -122,13 +122,14 @@ class GovernanceService:
         return self._remove(call, self._by_employee_no(call, e["employee_no"]), e.get("reason", "LEAVER"), start)
 
     # ---- by hand: organizations without an HR connection -----------------------------------------
-    def invite(self, call: Call, name: str, email: str, department: str, manager: str | None = None) -> tuple[str, str]:
+    def invite(self, call: Call, name: str, email: str, department: str, manager: str | None = None, **more) -> tuple[str, str]:
         """A joiner entered by an administrator, who is the manager unless another is named (someone has to approve the person's
         access requests). Returns the principal and an enrollment code for the caller to mail, never to show."""
         boss = manager or call.actor
         if self.identity.get(call, boss)["state"] != "ACTIVE":
             raise GuardFailed("the manager is not active")
-        uid = self._joiner(call, {"employee_no": f"INV-{local_id(self.clock.now())}", "email": email, "display_name": name, "department": department})["principal"]
+        uid = self._joiner(call, {"employee_no": more.pop("employee_no", None) or f"INV-{local_id(self.clock.now())}", "email": email, "display_name": name,
+                                  "department": department, **more})["principal"]
         self.relationships.set_manager(call, uid, boss)
         self.authn.void_enrollments(call, self.authn.open_enrollments(call, uid))          # the joiner's one-day code
         return uid, self.authn.issue_enrollment(call, uid, INVITE_TTL)

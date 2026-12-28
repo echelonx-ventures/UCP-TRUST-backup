@@ -328,6 +328,26 @@ def led_seal_iso(factory):
     check(s.read(B, "seg") == [] and s.read(A_US, "seg") == [], "segment visible across tenant or sovereign")
 
 
+@test("LED", "CT-LED-08 the search index: complete below its end, one indexer wins, gone with its segment")
+def led_index(factory):
+    s = factory()
+    fill(s, A, "seg", 6)
+    check(s.indexed_to(A, "seg") == 0 and s.find(A, "seg", "x") == [], "a new index is not empty")
+    check(s.index(A, "seg", 0, 4, [("x", 0), ("y", 1), ("x", 3), ("x", 3)]) is True, "the first batch was refused")
+    check(s.index(A, "seg", 0, 6, [("x", 5)]) is False and s.index(A, "seg", 5, 6, [("x", 5)]) is False, "a batch that repeats or leaves a gap was accepted")
+    check(s.indexed_to(A, "seg") == 4 and s.find(A, "seg", "x") == [3, 0], "wrong positions")
+    check(s.index(A, "seg", 4, 6, []) is True and s.index(A, "seg", 6, 6, []) is True and s.indexed_to(A, "seg") == 6, "an empty batch does not move the end")
+    check(s.find(A, "seg", "x", 3) == [0] and s.find(A, "seg", "x", None, 1) == [3], "before or limit not honoured")
+    check(s.find(B, "seg", "x") == [] and s.find(A_US, "seg", "x") == [] and s.find(A, "other", "x") == [], "index visible elsewhere")
+    check([(r.position, r.data) for r in s.read_at(A, "seg", [3, 0, 99])] == [(0, b"record-0"), (3, b"record-3")] and s.read_at(A, "seg", []) == [], "read_at")
+    won = []
+    ths = [threading.Thread(target=lambda: won.append(s.index(A, "seg", 6, 7, [("z", 6)]))) for _ in range(6)]
+    [t.start() for t in ths], [t.join() for t in ths]
+    check(sorted(won) == [False] * 5 + [True], f"several indexers won: {won}")
+    s.delete_segment(A, "seg", 1)
+    check(s.indexed_to(A, "seg") == 0 and s.find(A, "seg", "x") == [], "the index outlived its segment")
+
+
 @test("LED", "CT-LED-07 appending at the head: concurrent writers all succeed and the chain stays whole")
 def led_at_head(factory):
     s, bad = factory(), []

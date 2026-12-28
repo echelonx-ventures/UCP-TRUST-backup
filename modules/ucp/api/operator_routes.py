@@ -13,7 +13,7 @@ from ..core.errors import DomainError, Forbidden, GuardFailed, InvalidRequest, N
 from ..core.store import Call, system_call
 from ..localization.service import canonical_locale
 from ..notifications.service import TEMPLATES
-from ..ops import platform_texts
+from ..ops import offsite, platform_texts
 from ..ops.platform_settings import PLATFORM
 from ..ops.retention import check_retention
 from ..tenancy.signup import clean_email, clean_name
@@ -73,7 +73,7 @@ class OperatorRoutes:
     def opr_login(self, req):
         email, password, totp = req.text("email", "password", "totp")
         req.ctx = PLATFORM
-        return 200, self.c.operators.login(email, password, totp, req.client_ip)
+        return 200, self.c.operators.login(email, password, totp, req.client_ip, req.headers.get("x-device-id"))
 
     def opr_enroll(self, req):
         code, password = req.text("code", "password")
@@ -133,7 +133,7 @@ class OperatorRoutes:
                      "retention": c.retention.settings(), "web_origins": (c.settings.get("web-origins") or {"origins": []})["origins"], "brand": c.brand(), "texts": c.settings.get("texts") or {}, "limits": {k: dict(zip(("per_minute", "at_once"), (round(c.limit(k)[0] * 60, 4), c.limit(k)[1]))) for k in c.rate_limits},
                      "messages": {k: {"secret": t["secret"], "may": platform_texts.placeholders(t)[0], "variants": {x: list(v) for x, v in t["variants"].items()}} for k, t in TEMPLATES.items()},
                      "return_url": c.external.return_url, "templates": templates, "integrations": [self._hook(d) for d in self.c.settings.list()], "plans": b.list_plans(), "rules": b.rules(),
-                     "signup": self.c.signups.settings(), "email_ready": self.c.mail.ready, "tenants": tenants}
+                     "signup": self.c.signups.settings(), "email_ready": self.c.mail.ready, "backups": offsite.status(c), "tenants": tenants}
 
     def op_integration(self, req):
         kind, name = req.text("kind", "name")
@@ -145,7 +145,8 @@ class OperatorRoutes:
         if op == "test":
             kind = s.raw(uid)["kind"]
             if kind != "EMAIL":
-                return 200, {"PAYMENT": self.c.billing.test, "SIGN_IN": self.c.external.test, "MONITORING": self.c.test_monitoring}.get(kind, self.c.test_checks)(uid)
+                return 200, {"PAYMENT": self.c.billing.test, "SIGN_IN": self.c.external.test, "MONITORING": self.c.test_monitoring,
+                             "BOT_CHECK": self.c.bot_check.test, "LEAKED_PASSWORDS": self.c.leaked_passwords.test, "BACKUP": self.c.test_backup_storage}.get(kind, self.c.test_checks)(uid)
             (to,) = req.text("to")
             return 200, self.c.test_email(uid, to)
         call = self._op(req)
@@ -168,7 +169,8 @@ class OperatorRoutes:
         return 200, self.c.settings.put(call, name, value)
 
     def branding(self, req):
-        return 200, self.c.brand()
+        w = self.c.bot_check.widget()
+        return 200, {**self.c.brand(), "bot_check": {k: x for k, x in w.items() if k != "sources"} if w else None}
 
     # ---- another service's sign-in -------------------------------------------------------------------------------------
     @staticmethod

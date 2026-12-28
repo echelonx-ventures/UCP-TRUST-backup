@@ -533,7 +533,7 @@ class OperatorConsole(BrowserTest):
         page.get_by_label("Web address of your terms").fill("https://acme.example/terms")
         page.get_by_role("button", name="Save").click()
         expect(page.get_by_role("link", name="Create your own operator account")).to_be_visible()      # all that is left
-        expect(page.locator("main ul li")).to_have_count(1)
+        expect(page.locator("main ul li")).to_have_count(4)               # operators, bot check, leaked passwords, off-site copies
         # the existing company is put on a trial and subscribes
         page.get_by_role("tab", name="Companies").click()
         page.get_by_role("cell", name="Acme").click()
@@ -783,6 +783,85 @@ class AccountsInBrowser(BrowserTest):
         visitor.get_by_role("button", name="Send me the list").click()
         expect(visitor.get_by_role("heading", name="Check your email")).to_be_visible()
         self.assertIn("org=acme-group", self.c.channel.last_to("ada@acme.test")["body"])
+
+    def test_people_from_a_file(self):
+        sc, a = system_call(self.c.ctx_for(self.t["tenant"]), "test"), self.t["admins"][0]
+        a["enrollment_code"] = self.c.authn.issue_enrollment(sc, a["principal"])           # another test may have used the first one
+        ada = self.admin(0)
+        ada.get_by_role("link", name="People").click()
+        ada.get_by_text("Import people from a file").click()
+        text = "Name,Work email,Department,Manager,Notes\nKim Roy,kim.r@acme.test,Sales,sam.l@acme.test,x\nSam Lee,sam.l@acme.test,Sales,,\nNo Mail,,Sales,,\n"
+        ada.get_by_label("CSV file").set_input_files({"name": "people.csv", "mimeType": "text/csv", "buffer": text.encode()})
+        expect(ada.get_by_text("Columns not used: Notes")).to_be_visible()
+        expect(ada.get_by_text("These lines will be left out:")).to_be_visible()
+        shot(ada, "people-import")
+        ada.get_by_role("button", name="Invite 2 people").click()
+        expect(ada.get_by_text("Finished: 2 invited.")).to_be_visible()
+        expect(ada.get_by_role("cell", name="Kim Roy").first).to_be_visible()
+        self.assertIn("#enroll", self.c.channel.last_to("kim.r@acme.test")["body"])
+
+    def test_bot_check_leaks_and_backups_on_screen(self):
+        from tests.test_guessing import Services
+        svc = Services()
+        self.addCleanup(svc.server_close)
+        self.addCleanup(svc.shutdown)
+        self.c.dev_loopback_targets = self.c.call_out.allow_loopback = self.c.leaked_passwords.call_out.allow_loopback = True
+
+        def off():
+            for d in self.c.settings.list():
+                if d["state"] == "ENABLED":
+                    self.c.settings.set_state(self.c.tenancy.operator_call(PLATFORM, "sam"), d["uid"], False)
+        self.addCleanup(off)
+        op = self.page()
+        op.goto(f"{self.origin}/ui/#operator")
+        op.get_by_role("link", name="Use the platform key").or_(op.get_by_label("Platform key")).first.wait_for()
+        if op.get_by_role("link", name="Use the platform key").count():
+            op.get_by_role("link", name="Use the platform key").click()
+        op.get_by_label("Your name").fill("sam")
+        op.get_by_label("Platform key").fill("pk")
+        op.get_by_role("button", name="Open").click()
+        op.get_by_role("tab", name="Bot check").click()
+        op.get_by_role("button", name="Cloudflare Turnstile").click()
+        op.get_by_label("Site key").fill("pk-1")
+        op.get_by_label("Secret key").fill("sk")
+        op.get_by_label("Also check people who register").select_option("yes")
+        op.get_by_text("How to talk to this provider").click()
+        box = op.get_by_label("Provider description (JSON)")
+        box.fill(box.input_value().replace("https://challenges.cloudflare.com", svc.url))
+        op.get_by_role("button", name="Save").click()
+        op.get_by_role("button", name="Test", exact=True).click()
+        expect(op.get_by_text("The service accepted the secret key")).to_be_visible()
+        shot(op, "operator-bots")
+        op.get_by_role("button", name="Turn on").click()
+        expect(op.get_by_role("cell", name="On", exact=True)).to_be_visible()
+        op.get_by_role("tab", name="Leaked passwords").click()
+        op.get_by_role("button", name="Have I Been Pwned").click()
+        op.get_by_text("How to talk to this provider").click()
+        box = op.get_by_label("Provider description (JSON)")
+        box.fill(box.input_value().replace("https://api.pwnedpasswords.com", svc.url))
+        op.get_by_role("button", name="Save").click()
+        op.get_by_role("button", name="Turn on").click()
+        expect(op.get_by_role("cell", name="On", exact=True)).to_be_visible()
+        op.get_by_role("tab", name="Backups").click()
+        expect(op.get_by_text("none has been recorded yet").first).to_be_visible()
+        op.get_by_role("button", name="Add a storage").click()
+        expect(op.get_by_label("Secret access key")).to_be_visible()
+        shot(op, "operator-backups")
+        # a visitor: the form waits for the check, and each answer works once
+        v = self.page()
+        v.goto(f"{self.origin}/ui/#recover?tenant={self.t['tenant']}")
+        v.get_by_label("Email").fill("ada@acme.test")
+        v.get_by_role("button", name="Send me a link").click()
+        expect(v.get_by_text("Please complete the check")).to_be_visible()
+        v.get_by_role("button", name="I am human").click()
+        shot(v, "bot-check")
+        v.get_by_role("button", name="Send me a link").click()
+        expect(v.get_by_role("heading", name="Check your email")).to_be_visible()
+        v.goto(next(w for w in self.c.channel.last_to("ada@acme.test")["body"].split() if "#recover" in w))
+        v.get_by_label("New password").fill("summer holiday 2019")
+        v.get_by_label("Repeat password").fill("summer holiday 2019")
+        v.get_by_role("button", name="Set new password").click()
+        expect(v.get_by_text("data leak").or_(v.get_by_text("authenticator app as well"))).to_be_visible()
 
     def test_new_email_address(self):
         sc = system_call(self.c.ctx_for(self.t["tenant"]), "test")

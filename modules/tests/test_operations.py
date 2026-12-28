@@ -5,6 +5,7 @@ drills (SQLite always; PostgreSQL when the production infrastructure is configur
 security settings (when helm is installed)."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -334,6 +335,9 @@ class HelmChart(unittest.TestCase):
                        "automountServiceAccountToken: false", "path: /v1/ready", "path: /v1/health", "concurrencyPolicy: Forbid",
                        "seccompProfile: {type: RuntimeDefault}", "secretRef: {name: s}"):
             self.assertIn(needle, prod)
+        self.assertIn("--report --keep $BACKUP_KEEP", prod)
+        self.assertNotIn("--offsite", prod)
+        self.assertIn("--report --offsite", self.render("existingSecret=s", "backup.drillOffsite=true"))
         self.assertEqual(prod.count("readOnlyRootFilesystem: true"), 4)                            # server and three CronJobs
         self.assertNotIn("UCP_PLATFORM_KEY\n          value", prod)                                  # secrets only via secretRef
         tls = self.render("existingSecret=s", "tls.secretName=ucp-tls", "trustedProxies={10.0.0.0/8}")
@@ -346,6 +350,45 @@ class HelmChart(unittest.TestCase):
         self.assertIn("type: Recreate", lite)
         self.assertNotIn("kind: CronJob", lite)
         self.assertIn("name: UCP_JOBS_INTERVAL", lite)
+
+    def test_ingress_and_alerts(self):
+        web = self.render("existingSecret=s", "origin=https://id.acme.example", "ingress.enabled=true", "ingress.className=nginx", "ingress.clusterIssuer=le")
+        for needle in ("kind: Ingress", 'host: "id.acme.example"', "ingressClassName: nginx", 'cert-manager.io/cluster-issuer: "le"', "secretName: t-ucp-trust-ingress-tls",
+                       "path: /metrics", "name: t-ucp-trust-nowhere"):
+            self.assertIn(needle, web)
+        self.assertNotIn("nowhere", self.render("existingSecret=s", "ingress.enabled=true", "ingress.exposeMetrics=true"))
+        self.assertIn("needs metrics.serviceMonitor", self.render("existingSecret=s", "metrics.alerts.enabled=true", ok=False))
+        out = self.render("existingSecret=s", "metrics.alerts.enabled=true", "metrics.serviceMonitor.enabled=true", "metrics.dashboard.enabled=true")
+        self.assertIn("kind: PrometheusRule", out)
+        self.assertIn("> 93600", out)
+        self.assertIn("ucp-trust.json", out)
+
+
+class Monitoring(unittest.TestCase):
+    """Alerts and the dashboard are worth nothing if they ask for numbers the server does not publish, or name no remedy."""
+    def test_names_exist_and_every_alert_has_a_page(self):
+        c = Container(profile="memory", platform_key="pk")
+        Api(c)
+        published = set(re.findall(r"^# TYPE (\w+)", c.metrics.render(), re.M))
+        with open(os.path.join(CHART, "templates", "monitoring.yaml")) as f:
+            rules = f.read()
+        with open(os.path.join(CHART, "dashboard.json")) as f:
+            board = f.read()
+        used = {re.sub(r"_bucket$", "", n) for n in re.findall(r"\bucp_\w+", rules + board)}
+        self.assertEqual(used - published, set())
+        with open(os.path.join(ROOT, "deploy", "RUNBOOK.md")) as f:
+            book = re.findall(r"^### (\w+)$", f.read(), re.M)
+        self.assertEqual(sorted(re.findall(r"- alert: (\w+)", rules)), sorted(book))
+
+    def test_the_last_run_of_the_jobs_is_known(self):
+        c = Container(profile="memory", platform_key="pk", clock=ManualClock())
+        Client(Api(c)).call("POST", "/v1/platform/tenants", {"name": "x", "sovereign": "eu", "admins": [{"email": "a@x.test", "display_name": "A"}, {"email": "b@x.test", "display_name": "B"}]}, platform="pk", expect=201)
+        self.assertRegex(c.metrics.render(), r"ucp_jobs_last_run_time_seconds 0\b")
+        jobs.run_once(c)
+        self.assertRegex(c.metrics.render(), rf"ucp_jobs_last_run_time_seconds {c.clock.now() // 10**9}\b")
+        c.privacy.overdue = None
+        jobs.run_once(c)
+        self.assertRegex(c.metrics.render(), r"ucp_jobs_last_run_failures 1\b")
 
 
 if __name__ == "__main__":

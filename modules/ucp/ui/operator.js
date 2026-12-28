@@ -62,7 +62,8 @@ async function opReload(note) {
 
 const OP_TABS = [["companies", "Companies", opCompanies], ["providers", "Payment providers", () => opServices("PAYMENT")], ["plans", "Plans & prices", opPlans], ["rules", "Billing rules", opRules],
   ["email", "Email", () => opServices("EMAIL")], ["signup", "Sign-up", opSignup], ["signin", "Sign-in services", () => opServices("SIGN_IN")], ["identity", "Identity checks", () => opServices("IDENTITY")],
-  ["screening", "Screening", () => opServices("SCREENING")], ["monitoring", "Monitoring", () => opServices("MONITORING")], ["brand", "Name & support", opBrand], ["texts", "Messages", opTexts], ["limits", "Limits", opLimits],
+  ["screening", "Screening", () => opServices("SCREENING")], ["monitoring", "Monitoring", () => opServices("MONITORING")], ["backups", "Backups", opBackups], ["bots", "Bot check", () => opServices("BOT_CHECK")], ["leaks", "Leaked passwords", () => opServices("LEAKED_PASSWORDS")],
+  ["brand", "Name & support", opBrand], ["texts", "Messages", opTexts], ["limits", "Limits", opLimits],
   ["cleanup", "Data clean-up", opCleanup], ["sites", "Browser access", opSites], ["operators", "Operators", opOperators]];
 const OP_KINDS = {
   PAYMENT: ["Payment providers", "Add a provider:", "No payment provider yet."],
@@ -71,6 +72,9 @@ const OP_KINDS = {
   IDENTITY: ["Identity checks", "One service is used at a time. Add a service:", "None yet: identity checks are refused."],
   SCREENING: ["Sanctions screening", "One service is used at a time. Add a service:", "None yet: screening is refused."],
   MONITORING: ["Security monitoring", "Security events (never personal data) go to one service, such as your SIEM. It replaces any settings from the server's files.", "None yet. The events stay in the evidence of each organization."],
+  BACKUP: ["Off-site copies", "Every backup is encrypted on the server and then copied to this storage. One storage is used at a time.", "No off-site copy yet: a fire or a break-in could take the server and its backups together."],
+  BOT_CHECK: ["Bot check", "Shown on sign-up, registration, password reset and “find my organization”. One service is used at a time. Add a service:", "None yet: these forms are protected by limits only."],
+  LEAKED_PASSWORDS: ["Leaked passwords", "New passwords that appear in known data leaks are refused. One service is used at a time. Add a service:", "None yet: only a short list of common passwords is refused."],
 };
 
 async function opShow() {
@@ -83,6 +87,9 @@ async function opShow() {
     [!d.integrations.some((i) => i.kind === "PAYMENT" && i.state === "ENABLED"), "providers", "Add a payment provider and turn it on."],
     [!d.plans.some((p) => p.public), "plans", "Create at least one plan and offer it."],
     [!d.rules?.enabled, "rules", "Set the billing rules and switch billing on."],
+    [d.signup.enabled && !d.integrations.some((i) => i.kind === "BOT_CHECK" && i.state === "ENABLED"), "bots", "Add a bot check: sign-up is open to everyone."],
+    [!d.integrations.some((i) => i.kind === "LEAKED_PASSWORDS" && i.state === "ENABLED"), "leaks", "Turn on the check for leaked passwords. It needs no account."],
+    [!d.integrations.some((i) => i.kind === "BACKUP" && i.state === "ENABLED"), "backups", "Add a storage for off-site copies of the backups."],
     [!d.signup.enabled, "signup", "Open sign-up for companies."],
     [!d.operators.some((o) => o.role === "OWNER" && o.ready), "operators", "Create your own operator account, with a second factor."],
     [d.key_access && d.operators.some((o) => o.role === "OWNER" && o.ready), "operators", "Switch the platform key off, so nobody can act without an account."]].filter((t) => t[0]);
@@ -109,7 +116,7 @@ function opServices(kind) {
   const list = OP.data.integrations.filter((i) => i.kind === kind), editor = h("div");
   const edit = (doc, preset) => editor.replaceChildren(opServiceForm(kind, doc, preset));
   const [title, note, empty] = OP_KINDS[kind], fixed = !!OP_FIXED[kind];
-  const add = fixed ? act(kind === "EMAIL" ? "Add an email service" : "Add a monitoring service", async () => edit(null, null), "primary")
+  const add = fixed ? act({ EMAIL: "Add an email service", MONITORING: "Add a monitoring service", BACKUP: "Add a storage" }[kind], async () => edit(null, null), "primary")
     : OP.data.templates.providers.filter((p) => p.kind === kind).map((p) => act(p.name, async () => edit(null, p)));
   const doIt = (i, op, text) => act(text, async () => {
     if (op === "remove" && !await confirmDialog("Remove this service?", `${i.name} and its stored keys are deleted.`, "Remove it")) return;
@@ -125,15 +132,18 @@ function opServices(kind) {
 
 const OP_FIXED = {
   EMAIL: [["host", "Mail server (SMTP host)"], ["port", "Port"], ["security", "Encryption", ["starttls", "tls"]], ["from", "Sender, e.g. Acme <no-reply@acme.example>"], ["username", "User name"], ["password", "Password or API key"]],
+  BACKUP: [["endpoint", "Address of the storage", null, "Any S3-compatible storage, e.g. https://s3.eu-central-1.amazonaws.com. Choose another provider or region than the server's"],
+    ["region", "Region", null, "As the provider names it, e.g. eu-central-1 or auto"], ["bucket", "Bucket"], ["folder", "Folder"], ["access_key", "Access key ID"],
+    ["secret_key", "Secret access key", null, "Needs the rights to list, read and write, not to delete. Remove old copies with a lifecycle rule at the provider"]],
   MONITORING: [["endpoint", "Address of the monitoring service (SIEM)"], ["token", "Authorization header"], ["min_severity", "Send events from", ["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]]],
 };
-const shape = (d) => JSON.stringify([d.webhook, d.issuer, d.hits, d.result]);
+const shape = (d) => JSON.stringify([d.webhook, d.issuer, d.hits, d.result, d.widget, d.hash && d.base_url]);
 
 function opServiceForm(kind, doc, preset) {
   const definition = doc?.definition || preset?.definition || {}, help = preset?.help
     || (OP_FIXED[kind] ? null : OP.data.templates.providers.find((p) => p.kind === kind && shape(p.definition) === shape(definition))?.help);
-  const fields = doc?.fields || definition.fields || OP_FIXED[kind].map(([name, label, options]) => ({ name, label, options, secret: name === "password" || name === "token", optional: name === "port" || name === "token" }));
-  const name = opText("Name", doc?.name || preset?.name || (kind === "EMAIL" ? "Email" : "Monitoring"), { required: true, hint: kind === "SIGN_IN" ? "People see: Continue with …" : null });
+  const fields = doc?.fields || definition.fields || OP_FIXED[kind].map(([name, label, options, hint]) => ({ name, label, options, hint, secret: ["password", "token", "secret_key"].includes(name), optional: ["port", "token", "folder"].includes(name) }));
+  const name = opText("Name", doc?.name || preset?.name || ({ EMAIL: "Email", BACKUP: "Off-site storage" }[kind] || "Monitoring"), { required: true, hint: kind === "SIGN_IN" ? "People see: Continue with …" : null });
   const inputs = {}, body = h("textarea", { spellcheck: false, rows: 18, "aria-label": "Provider description (JSON)" }, JSON.stringify(definition, null, 1));
   const rows = fields.map((f) => {
     const x = f.options ? opSelect(f.label, doc?.values[f.name], f.options.map((o) => [o, o])) : opText(f.label, f.secret ? "" : doc?.values[f.name],
@@ -161,6 +171,14 @@ function opServiceForm(kind, doc, preset) {
       await opReload("Saved");
       app.querySelector("main .stack").append(opServiceForm(kind, saved, null));
     }), doc ? h("div", { class: "stack tight" }, kind === "EMAIL" ? to.row : null, h("div", { class: "row" }, test), result) : null);
+}
+
+function opBackups() {
+  const { backup: b, drill: d } = OP.data.backups, old = (x, days) => !x?.last_good || Date.now() - x.last_good / 1e6 > days * 864e5;
+  const line = (label, x, days, never) => h("p", null, badge(!x ? "Never" : !x.ok ? "Failed" : old(x, days) ? "Overdue" : "OK", !x || !x.ok || old(x, days) ? "bad" : "ok"), " ", label,
+    x ? ` ${when(x.last)}${x.ok ? "" : `: ${x.problem || "unknown problem"}. Last good one: ${when(x.last_good)}`}` : ` ${never}`, x?.ok && x.offsite === false ? " (on the server only)" : "");
+  return h("div", { class: "stack" }, card("Backups", null, line("Last backup:", b, 2, "none has been recorded yet."), line("Last restore test:", d, 9, "none has been recorded yet."),
+    h("p", { class: "muted" }, "A schedule outside this console makes backups and tests restoring them; the runbook describes both.")), opServices("BACKUP"));
 }
 
 // ---- plans -----------------------------------------------------------------------------------------------------------------------

@@ -120,7 +120,7 @@ def compose_smoke():
         time.sleep(7)
         logs = sh(*base, "logs", "otel-collector").stdout
         check("traces reach the OpenTelemetry collector", '"data_type": "traces"' in logs, logs[-300:])
-        r = sh(*base, "exec", "-T", "ucp", "sh", "-c", "python /app/modules/backup.py create --profile production --out /tmp/b && "
+        r = sh(*base, "exec", "-T", "ucp", "sh", "-c", "python /app/modules/backup.py create --profile production --out /tmp/b --report --keep 2 && "
                "python /app/modules/backup.py drill --in /tmp/b", check=False)
         check("production backup and restore drill", r.returncode == 0 and "drill passed" in r.stdout, r.stdout + r.stderr)
     finally:

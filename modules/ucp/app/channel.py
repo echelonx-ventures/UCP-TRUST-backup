@@ -78,3 +78,33 @@ class ConfiguredSink(SecurityEventSink):
         if wanted and sink(on[1]).export(ctx, wanted) < len(wanted):
             raise Unavailable("the monitoring service accepted only part of the events")
         return len(events)
+
+
+def storage(values: dict, allow_loopback: bool = False):
+    from ucp_s3 import S3BackupStorage
+    return S3BackupStorage(*(values.get(k, "") for k in ("endpoint", "region", "bucket", "access_key", "secret_key", "folder")), allow_loopback=allow_loopback)
+
+
+def storage_from_env(env) -> dict | None:
+    """For a server without a database to read the settings from: restoring after a disaster."""
+    names = ("endpoint", "region", "bucket", "folder", "access_key", "secret_key")
+    return {k: env.get(f"UCP_OFFSITE_{k.upper()}", "") for k in names} if env.get("UCP_OFFSITE_ENDPOINT") else None
+
+
+def test_storage(values: dict, allow_loopback: bool) -> dict:
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        there, back = os.path.join(d, "a"), os.path.join(d, "b")
+        with open(there, "wb") as f:
+            f.write(b"This file shows that off-site backups can be stored and read. It can be deleted.")
+        try:
+            s = storage(values, allow_loopback)
+            s.put("connection-test.txt", there)
+            s.get("connection-test.txt", back)
+            s.names()
+            with open(back, "rb") as f, open(there, "rb") as g:
+                same = f.read() == g.read()
+            return {"ok": same, "message": "A file was stored, read back and listed." if same else "The storage returned something else than was stored."}
+        except ContractError as e:
+            return {"ok": False, "message": str(e)}
