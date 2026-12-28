@@ -98,8 +98,8 @@ class RedTeam(Harness, unittest.TestCase):
         try:
             for method, _, fn, auth, template in self.api.routes:
                 src = inspect.getsource(fn)
-                fields = set(re.findall(r'"(\w+)"', " ".join(re.findall(r'(?:need|text)\(([^)]*)\)', src)))) | \
-                    set(re.findall(r'(?:json\.get|opt_text)\("(\w+)"', src))
+                fields = sorted(set(re.findall(r'"(\w+)"', " ".join(re.findall(r'(?:need|text)\(([^)]*)\)', src)))) | \
+                    set(re.findall(r'(?:json\.get|opt_text)\("(\w+)"', src)))       # sorted: the same seed gives the same requests
                 for i in range(30):
                     path = re.sub(r"\{(\w+)\}", lambda m: rnd.choice(ids + ["approve", "revoke", "verify"]), template)
                     if rnd.random() < 0.2:

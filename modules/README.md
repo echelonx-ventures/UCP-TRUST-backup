@@ -36,17 +36,17 @@ graph store and workflow engine, passing `conformance/infrastructure` with them,
 ## Run
 
 ```
-# tests (both profiles), from the modules directory
-cd modules
-python3 -m unittest discover -s tests
-UCP_PROFILE=sqlite UCP_DATA_DIR=/tmp/ucp python3 -m unittest tests.test_workforce_e2e
-cd ..
+# tests, several files at a time (add file names to run only those)
+python3 scripts/run_tests.py
 
 # server (Python 3.10 or newer; keep both keys: ./data cannot be read with another master key)
 export UCP_PLATFORM_KEY=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')
 export UCP_MASTER_KEY=$(python3 -c 'import secrets;print(secrets.token_hex(32))')   # keep it outside ./data
 python3 modules/serve.py --profile sqlite --data ./data --port 8080 --jobs-interval 60
 ```
+
+The same tests run on GitHub for every push (`.github/workflows/tests.yml`): on Python 3.10 and 3.13, on PostgreSQL, Redis and a key
+module, in Chrome, and against the container image. They need no secrets and deploy nothing.
 
 Create a tenant (returns admin enrollment codes and machine-client secrets once):
 
